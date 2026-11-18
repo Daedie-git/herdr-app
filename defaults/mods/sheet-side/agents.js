@@ -7,6 +7,60 @@ const urgency = status => rank[status] ?? 0;
 const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
 
+const machineOf = address => address.includes("/") ? address.split("/", 1)[0] : "";
+const tuple = (row, length) => Array.isArray(row) && row.length === length;
+function snapshot(label, validRow) {
+  if (!label) return undefined;
+  try {
+    const rows = JSON.parse(label);
+    if (Array.isArray(rows) && rows.every(validRow)) return rows;
+  } catch { /* Missing/unsupported snapshots keep the normal terminal view. */ }
+}
+
+// Same snapshot policy as the standalone Agents mod. Mods load files only within their own root.
+function coordinatorView(all) {
+  const piRuns = new Map(), claudeSlots = new Map();
+  for (const t of all) {
+    const pi = snapshot(t.labels?.["pi-subagents.active"], scope => tuple(scope, 2) && typeof scope[0] === "string"
+      && Array.isArray(scope[1]) && scope[1].every(row => tuple(row, 2) && typeof row[0] === "string" && typeof row[1] === "boolean"));
+    if (pi) piRuns.set(t.address, new Map(pi.map(([scope, rows]) => [scope, new Map(rows)])));
+    const claude = snapshot(t.labels?.["claude-sidecar.active"], row => tuple(row, 3)
+      && typeof row[0] === "string" && typeof row[1] === "string" && typeof row[2] === "boolean");
+    if (claude) claudeSlots.set(t.address, claude);
+  }
+  const hidden = new Set(), waiting = new Set();
+  const visible = all.filter(t => {
+    if (!t.parent) return true;
+    const name = t.labels?.["herdr-subagents.agent"];
+    const machine = machineOf(t.address);
+    const parentMachine = machineOf(t.parent);
+    // A remote coordinator's aliases are not the viewer's. Only its own
+    // machine can be identified without translating those aliases.
+    if (parentMachine && machine !== parentMachine) return true;
+    const scope = parentMachine ? "" : machine;
+    const pi = name && piRuns.get(t.parent)?.get(scope);
+    const claude = claudeSlots.get(t.parent);
+    let blocked;
+    if (pi) blocked = pi.get(t.address.split("/").at(-1));
+    else if (claude && (/^sidecar-\d+-/.test(name ?? "") || t.labels?.["sidecar.agent"])) {
+      const suffix = name?.match(/-r[1-9]\d*$/)?.[0];
+      blocked = claude.find(([machine, id]) => machine === scope
+        && (name === id || (suffix && name === id.slice(0, 31 - suffix.length) + suffix)))?.[2];
+    } else return true;
+    if (blocked === true) waiting.add(t.address);
+    if (blocked === undefined) hidden.add(t.address);
+    return blocked !== undefined;
+  });
+  // A finished helper can still have live descendants. Skip only its own row.
+  const hiddenParents = new Map(all.filter(t => hidden.has(t.address)).map(t => [t.address, t.parent]));
+  return { hidden, waiting, visible: visible.map(t => {
+    let parent = t.parent;
+    for (let left = hiddenParents.size; left > 0 && hiddenParents.has(parent); left--) parent = hiddenParents.get(parent);
+    if (hiddenParents.has(parent)) parent = null;
+    return parent === t.parent ? t : { ...t, parent };
+  }) };
+}
+
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
@@ -245,10 +299,16 @@ export class AgentList {
       .child(mark(t, status, byPriority));
   }
 
-  rows(t, rail) {
-    const all = terminals();
-    if (this.persist) this.restorePins(all);
-    const list = agents().map(agent => {
+  snapshot() {
+    const terminalsNow = terminals();
+    const { hidden, waiting, visible } = coordinatorView(terminalsNow);
+    const list = agents().filter(a => !hidden.has(a.address)).map(a => waiting.has(a.address) ? { ...a, status: "blocked" } : a);
+    return { list, terminalsNow, waiting, visible };
+  }
+
+  rows(t, rail, { list: snapshot, terminalsNow, waiting, visible } = this.snapshot()) {
+    if (this.persist) this.restorePins(terminalsNow);
+    const list = snapshot.map(agent => {
       const request = this.pendingPins.get(agent.address);
       if (!request?.visible) return agent;
       if (request.accepted && agent.pinned === request.pinned) {
@@ -259,7 +319,7 @@ export class AgentList {
     });
     const listed = new Map(list.map(a => [a.address, a.status]));
     const families = new Map();
-    for (const k of all) {
+    for (const k of visible) {
       if (!k.parent || k.state !== "live") continue;
       if (!families.has(k.parent)) families.set(k.parent, []);
       families.get(k.parent).push(k);
@@ -268,7 +328,8 @@ export class AgentList {
       const members = families.get(parent) ?? [];
       return members.flatMap((k, i) => {
         const last = i === members.length - 1;
-        const status = listed.get(k.address) ?? (k.status === "error" ? "blocked" : k.status === "done" ? "idle" : k.status);
+        const status = waiting.has(k.address) ? "blocked"
+          : listed.get(k.address) ?? (k.status === "error" ? "blocked" : k.status === "done" ? "idle" : k.status);
         return [{ terminal: k, status, lines: [...lead, last ? "└" : "├"] }, ...tree(k.address, [...lead, last ? "" : "│"])];
       });
     };

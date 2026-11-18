@@ -210,16 +210,16 @@ for (const sort of ["priority", "grouped"]) for (const named of [false, true]) t
 });
 
 // A kept sub-agent: started by t1 (`hc run`), then given a pane (`terminal.keep`).
-function keptRender(sort: string, { width = 268, kept = [{ address: "t3", parent: "t1" }], paneless = [] as { address: string; parent: string }[], pinned = [] as string[], statuses = {} as Record<string, string>, others = [] as string[] } = {}) {
+function keptRender(sort: string, { width = 268, kept = [{ address: "t3", parent: "t1" }], paneless = [] as { address: string; parent: string }[], pinned = [] as string[], labels = {} as Record<string, Record<string, string>>, statuses = {} as Record<string, string>, others = [] as string[], root = "t1" } = {}) {
   const program = { name: "Claude", key: "claude", agent: true };
   const status = (address: string) => statuses[address] ?? "working";
   const row = (address: string, seq: number) => ({ address, pane: `p-${address}`, tab: "tab1", space: "s1", space_name: "Project", program, title: `Task ${address}`, status: status(address), seq, pinned: pinned.includes(address) });
-  const list = [row("t1", 1), ...kept.map((k, i) => row(k.address, i + 2)), ...others.map((a, i) => row(a, i + 10))];
-  const live = (address: string, parent: string | null) => ({ address, parent, state: "live", status: status(address), program, labels: {} });
+  const list = [row(root, 1), ...kept.map((k, i) => row(k.address, i + 2)), ...others.map((a, i) => row(a, i + 10))];
+  const live = (address: string, parent: string | null) => ({ address, parent, state: "live", status: status(address), program, labels: labels[address] ?? {} });
   const orders: string[][] = [];
   const { agents, writes } = harness([], {
     agents: () => list,
-    terminals: () => [live("t1", null), ...others.map(a => live(a, null)), ...paneless.map(k => live(k.address, k.parent)), ...kept.map(k => live(k.address, k.parent))],
+    terminals: () => [live(root, null), ...others.map(a => live(a, null)), ...paneless.map(k => live(k.address, k.parent)), ...kept.map(k => live(k.address, k.parent))],
     panes: () => list.map(a => ({ tab: a.tab, terminal: a.address, program, title: a.title })), focused: () => null,
     spaces: () => [{ tabs: [{ id: "tab1", name: "Project", named: true }] }],
     layout: () => ({ id: "sidebar", size: { px: width } }), shared: () => sort,
@@ -280,6 +280,106 @@ test("a kept sub-agent keeps its own done status; a pane-less one stays idle", (
   expect(kidStatus({ address: "t4", status: "done" }, listed)).toBe("idle");
   expect(kidStatus({ address: "t4", status: "error" }, listed)).toBe("blocked");
   expect(kidStatus({ address: "t4", status: "working" }, listed)).toBe("working");
+});
+
+for (const sort of ["priority", "grouped"]) test(`${sort}: Claude's sidecar list hides finished requests without treating live terminals as finished`, () => {
+  const root = "t1";
+  const active = "sidecar-1-reviewer";
+  const waiting = "sidecar-2-researcher";
+  const label = "claude-sidecar.active";
+  const named = (id: string) => ({ "herdr-subagents.agent": id });
+  const labels = {
+    [root]: { [label]: JSON.stringify([["", active, false], ["other", waiting, true]]) },
+    t3: named("sidecar-3-reviewer"), // An old failure, still live and with its own pane.
+    t4: named(active),
+    "other/t4": named(active), // Same agent name on a different core.
+    "other/t5": named(`${waiting}-r2`), // Reopened under a different terminal name.
+    t6: { "sidecar.agent": "legacy" },
+    t7: named("independent-helper"),
+  };
+  const args = { root, labels, kept: [{ address: "t3", parent: root }], pinned: ["t3"],
+    paneless: ["t4", "other/t4", "other/t5", "t6", "t7"].map(address => ({ address, parent: root })),
+    statuses: { [root]: "done", t3: "blocked", "other/t4": "error", "other/t5": "idle", t6: "error" } };
+  const before = keptRender(sort, args);
+  expect(before.ids.filter(id => id.startsWith("sub-"))).toEqual(["sub-t4", "sub-other/t5", "sub-t7"]);
+  expect(before.ids).not.toContain("ag-t3");
+  expect(before.texts.get("sub-other/t5")).toMatch(/!|Needs you/);
+  labels[root][label] = "[]";
+  const after = keptRender(sort, { ...args, statuses: { ...args.statuses, t7: "idle" } });
+  expect(after.ids.filter(id => id.startsWith("sub-"))).toEqual(["sub-t7"]);
+  expect(after.texts.get("ag-" + root)).not.toMatch(/!|Needs you/);
+  expect(keptRender(sort, { ...args, width: 44 }).order).toEqual([root]);
+  for (const unknown of ["", '["not a snapshot"]']) {
+    labels[root][label] = unknown;
+    expect(keptRender(sort, args).ids).toContain("sub-t3");
+  }
+});
+
+for (const sort of ["priority", "grouped"]) test(`${sort}: Pi's run list hides stale child terminals only on machines it has reported`, () => {
+  const root = "t1";
+  const label = "pi-subagents.active";
+  const managed = { "herdr-subagents.agent": "explore" };
+  const labels = {
+    [root]: { [label]: JSON.stringify([["", [["t4", true]]], ["known", [["t4", false]]]]) },
+    t3: managed,
+    t4: managed,
+    "known/t4": managed,
+    "known/t5": managed,
+    "unknown/t4": managed,
+  };
+  const args = { root, labels, kept: [{ address: "t3", parent: root }], pinned: ["t3"],
+    paneless: ["t4", "known/t4", "known/t5", "unknown/t4", "t6"].map(address => ({ address, parent: root })),
+    statuses: { [root]: "done", t3: "blocked", t4: "idle", "known/t5": "error" } };
+  const before = keptRender(sort, args);
+  expect(before.ids.filter(id => id.startsWith("sub-"))).toEqual(["sub-t4", "sub-known/t4", "sub-unknown/t4", "sub-t6"]);
+  expect(before.ids).not.toContain("ag-t3");
+  expect(before.texts.get("sub-t4")).toMatch(/!|Needs you/);
+  labels[root][label] = JSON.stringify([["", []], ["known", [["t5", false]]]]);
+  const after = keptRender(sort, { ...args, statuses: { ...args.statuses, "known/t5": "working" } });
+  expect(after.ids.filter(id => id.startsWith("sub-"))).toEqual(["sub-known/t5", "sub-unknown/t4", "sub-t6"]);
+  expect(after.texts.get("ag-" + root)).not.toMatch(/!|Needs you/);
+});
+
+test("both Agents views preserve helpers when a remote coordinator's aliases collide", async () => {
+  const sidebar = (await readFile(new URL("../defaults/mods/sheet-side/agents.js", import.meta.url), "utf8"))
+    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+  const parent = "remote/t1";
+  const helper = (address: string, name: string) => ({ address, parent, state: "live", status: "working", labels: { "herdr-subagents.agent": name } });
+  const all = [
+    { address: parent, labels: { "claude-sidecar.active": JSON.stringify([
+      ["remote", "sidecar-2-waiting", false], ["", "sidecar-2-waiting", true],
+      ["workstation", "sidecar-3-local", false], ["from-parent", "sidecar-4-alias", true],
+      ["from-viewer", "sidecar-5-other-machine", false],
+    ]) } },
+    helper("remote/t2", "sidecar-1-old"), helper("remote/t3", "sidecar-2-waiting"), helper("t4", "sidecar-3-local"),
+    helper("from-viewer/t5", "sidecar-4-alias"), { ...helper("remote/t6", "nested"), parent: "remote/t2", status: "blocked" },
+  ];
+  const order: string[][] = [];
+  const globals = {
+    localStorage: { getItem: () => null }, shared: () => "grouped", terminals: () => all, panes: () => [], spaces: () => [],
+    focused: () => null, layoutOptions: () => ({}), toggleSidebar() {},
+    agents: () => all.slice(0, -1).map(({ address }, seq) => ({ address, seq, status: "working", pinned: address === "remote/t2" })),
+    setAgentOrder: (addresses: string[]) => order.push(addresses), div: element, svg: element, h_flex: element, v_flex: element,
+  };
+  const main = (await readFile(new URL("../defaults/mods/sheet-side/main.js", import.meta.url), "utf8"))
+    .replace(/^import .*;\n/gm, "").replace(/^export default /gm, "");
+  const { AgentList, SheetSide } = new Function("View", ...Object.keys(globals), `${sidebar}\n${main}; return { AgentList, SheetSide };`)(class {}, ...Object.values(globals));
+  const view = new SheetSide();
+  view.agents = new AgentList({}, false);
+  view.button = element;
+  const rail = view.agentList({}, true);
+  expect(order.at(-1)).toEqual([parent, "remote/t3", "t4", "from-viewer/t5"]);
+  expect(textOf(rail.node)).toContain("!");
+  const wide = textOf(view.agentList({}, false).node);
+  expect(wide).toMatch(/Agents 4 1 needs you/);
+  expect(wide).toContain("remote/t6");
+  const bare = keptRender("priority", { root: parent, kept: [{ address: "t4", parent }],
+    paneless: [{ address: "remote/t2", parent }, { address: "remote/t3", parent }, { address: "from-viewer/t5", parent }, { address: "remote/t6", parent: "remote/t2" }],
+    labels: Object.fromEntries(all.map(t => [t.address, t.labels])) });
+  expect(bare.ids).toContain("sub-t4");
+  expect(bare.ids).toContain("sub-from-viewer/t5");
+  expect(bare.texts.get("sub-remote/t3")).toMatch(/!|Needs you/);
+  expect(bare.ids).toContain("sub-remote/t6");
 });
 
 for (const width of [268, 44]) test(`the focused agent's row is marked as selected ${width < 160 ? "in the rail" : "in the wide list"}`, () => {
