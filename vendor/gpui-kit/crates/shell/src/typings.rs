@@ -1940,6 +1940,23 @@ const ELEMENT_METHODS: &str = r#"    /**
      * Runs natively at about 30 fps, only while drawn. `ms` at least 100.
      */
     spin<Self extends Element>(this: Self, ms: number): Self;
+    /** `video`: hold the frame shown (default false). A paused video decodes nothing. */
+    paused<Self extends Element>(this: Self, paused: boolean): Self;
+    /** `video`: start over at the end (default true); otherwise stop on the last frame. */
+    looping<Self extends Element>(this: Self, looping: boolean): Self;
+    /**
+     * `video`: show the frame at `seconds`, paused or playing. Applied once per
+     * distinct `token`, so render can keep returning the same seek.
+     */
+    seek<Self extends Element>(this: Self, seconds: number, token: string | number): Self;
+    /**
+     * `video`: the shown frame's time in seconds and the file's duration (null
+     * when unknown), after paint: on every change at most 4 times a second while
+     * playing, and at once on a pause, seek or end.
+     */
+    on_time<Self extends Element>(this: Self, handler: (time: number, duration: number | null, cx: Context) => void): Self;
+    /** `video`: the file cannot be read or decoded. Once per source. */
+    on_error<Self extends Element>(this: Self, handler: (message: string, cx: Context) => void): Self;
 
     /**
      * Which thumb of a range slider a `SliderThumb` is: the one at the start
@@ -2136,6 +2153,17 @@ const ELEMENTS: &str = r#"
    * are supported by the host image loader.
    */
   export function image(path: string): NativeElement;
+
+  /**
+   * HERDR: a local video file, played natively with ffmpeg (no sound). The path
+   * is relative to the application's directory, like `image`, or absolute where
+   * the host allows local files (Herdr does). Needs `.id(name)`. The picture
+   * keeps its aspect ratio, centered in the element's box. Control it with
+   * `paused`, `looping` and `seek`; hear it with `on_time` and `on_error`. At
+   * most 4 videos decode at once; another waits on its last frame. Older hosts
+   * lack it: `import * as kit from "gpui-kit"; kit.video?.(path)`.
+   */
+  export function video(path: string): NativeElement;
 
   /** The visible items, as a half-open `[start, end)` interval. */
   export interface ItemRange {
@@ -4240,6 +4268,11 @@ mod tests {
         "frames",
         "loop",
         "spin",
+        "paused",
+        "looping",
+        "seek",
+        "on_time",
+        "on_error",
         "hover",
         "active",
         "focus",

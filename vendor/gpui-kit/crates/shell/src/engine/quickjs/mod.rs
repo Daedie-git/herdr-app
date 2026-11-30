@@ -1123,6 +1123,8 @@ pub(crate) mod exports {
         "div",
         "svg",
         "image",
+        // HERDR: a local video file, played natively.
+        "video",
         // GPUI's own lazy lists. Base's virtual lists live in `gpui-base`;
         // these are GPUI's, and are exported where `div` is.
         "list",
@@ -4274,6 +4276,64 @@ impl ShellRuntime {
         scheduler::drain_runtime_jobs(self, window, cx);
     }
 
+    /// HERDR: a `video`'s `on_time((t, duration, cx) => ...)`; `duration` is
+    /// `null` when the file does not say.
+    pub(crate) fn dispatch_video_time(
+        self: &Rc<Self>,
+        id: CallbackId,
+        time: f64,
+        duration: Option<f64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(entry) = self.callbacks.borrow().get(id) else { return };
+        if entry.application.as_ref().is_some_and(|application| !application.is_active()) {
+            return;
+        }
+        let Some(view) = entry.live_view() else { return };
+        let policy = view.as_ref().map(|view| view.read(cx).policy())
+            .unwrap_or_else(crate::policy::default);
+        let (_guard, generation) = scope::enter_with_application(
+            self, window, cx, ScopePhase::Event, view, policy, entry.application.clone(),
+        );
+        let result = self.with_js(|ctx| {
+            let handler = entry.value.clone().restore(ctx)?;
+            handler.call::<_, ()>((time, duration, context_object(ctx, ContextBinding::Call(generation))?))
+        });
+        if let Err(error) = result {
+            tracing::error!("error in video time handler: {error}");
+        }
+        scheduler::drain_runtime_jobs(self, window, cx);
+    }
+
+    /// HERDR: a `video`'s `on_error((message, cx) => ...)`.
+    pub(crate) fn dispatch_video_error(
+        self: &Rc<Self>,
+        id: CallbackId,
+        message: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(entry) = self.callbacks.borrow().get(id) else { return };
+        if entry.application.as_ref().is_some_and(|application| !application.is_active()) {
+            return;
+        }
+        let Some(view) = entry.live_view() else { return };
+        let policy = view.as_ref().map(|view| view.read(cx).policy())
+            .unwrap_or_else(crate::policy::default);
+        let (_guard, generation) = scope::enter_with_application(
+            self, window, cx, ScopePhase::Event, view, policy, entry.application.clone(),
+        );
+        let result = self.with_js(|ctx| {
+            let handler = entry.value.clone().restore(ctx)?;
+            handler.call::<_, ()>((message, context_object(ctx, ContextBinding::Call(generation))?))
+        });
+        if let Err(error) = result {
+            tracing::error!("error in video error handler: {error}");
+        }
+        scheduler::drain_runtime_jobs(self, window, cx);
+    }
+
     pub(crate) fn dispatch_mouse_move(
         self: &Rc<Self>,
         id: CallbackId,
@@ -6155,6 +6215,19 @@ globalThis.__gpui = (() => {
     return this;
   };
 
+  // HERDR: a video's position. Applied once per distinct token, so a script
+  // can keep returning the same seek from render without rewinding again.
+  methods.seek = function (seconds, token) {
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+      throw new TypeError("seek(seconds, token) expects a finite number of seconds, 0 or more");
+    }
+    if (typeof token !== "string" && !(typeof token === "number" && Number.isFinite(token))) {
+      throw new TypeError("seek(seconds, token) expects a string or number token");
+    }
+    __apply(this.__id, "seek", [seconds, token]);
+    return this;
+  };
+
   // HERDR: an svg turning once every `ms`, forever (a spinner), natively.
   methods.spin = function (ms) {
     const period = finiteDuration(ms ?? 1000, "spin period");
@@ -7158,6 +7231,7 @@ globalThis.__gpui = (() => {
     v_flex: () => element(__v_flex()),
     svg: (path) => element(__svg(String(path))),
     image: (path) => element(__image(String(path))),
+    video: (path) => element(__video(String(path))),
     PathBuilder: {
       fill: () => pathBuilder(true, 0),
       stroke: (width) => pathBuilder(false, finitePositive(width, "stroke width")),
@@ -7550,6 +7624,11 @@ impl ShellRuntime {
                 "default_open",
                 "overlay_closable",
                 "with_item_to_measure_index",
+                // HERDR: `video`.
+                "paused",
+                "looping",
+                "on_time",
+                "on_error",
             ]
             .into_iter()
             .enumerate()
@@ -7623,6 +7702,7 @@ impl ShellRuntime {
             )?;
             text_constructor(&globals, "__svg", runtime.clone(), Component::Svg)?;
             text_constructor(&globals, "__image", runtime.clone(), Component::Image)?;
+            text_constructor(&globals, "__video", runtime.clone(), Component::Video)?;
             text_constructor(
                 &globals,
                 "__accordion",
@@ -8496,6 +8576,8 @@ impl ShellRuntime {
             | "on_selection_change"
             | "on_resize"
             | "on_size_change"
+            | "on_time"
+            | "on_error"
             | "on_change"
             | "token"
             | "on_token_click"
@@ -8615,6 +8697,9 @@ impl ShellRuntime {
             | "spring"
             | "frames"
             | "spin"
+            | "paused"
+            | "looping"
+            | "seek"
             | "loop" => {
                 let bridged = args.values(method)?;
                 let name = match method {
@@ -8672,6 +8757,9 @@ impl ShellRuntime {
                     "spring" => "spring",
                     "frames" => "frames",
                     "spin" => "spin",
+                    "paused" => "paused",
+                    "looping" => "looping",
+                    "seek" => "seek",
                     "loop" => "loop",
                     "href" => "href",
                     "drag_paths" => "drag_paths",
@@ -10529,6 +10617,8 @@ fn callback_op_name(method: &str) -> Option<&'static str> {
         "on_item_secondary_click" => "on_item_secondary_click",
         "on_resize" => "on_resize",
         "on_size_change" => "on_size_change",
+        "on_time" => "on_time",
+        "on_error" => "on_error",
         "tab_bar" => "tab_bar",
         "empty_group" => "empty_group",
         "drop_indicator" => "drop_indicator",

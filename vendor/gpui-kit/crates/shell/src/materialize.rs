@@ -313,6 +313,12 @@ struct Behavior {
     loops: SmallVec<[Loop; 1]>,
     /// HERDR: `spin(ms)`: an svg turning once every `ms`.
     spin: Option<f64>,
+    /// HERDR: a `video`'s `paused`, `looping` (default on) and `seek`.
+    paused: bool,
+    looping: Option<bool>,
+    seek: Option<(f64, String)>,
+    on_time: Option<CallbackId>,
+    on_error: Option<CallbackId>,
     disabled: bool,
     selectable: Option<bool>,
     text_scrollable: Option<bool>,
@@ -1534,6 +1540,33 @@ fn materialize_component(
             let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
             image.style().refine(&refinement);
             image.into_any_element()
+        }
+        // HERDR: a native video (see `crate::video`). `herdr-app check` only
+        // describes, so it never starts a decoder.
+        Component::Video(path) => {
+            warn_unhonoured_a11y(&behavior, "video", &[]);
+            if checking() {
+                let mut placeholder = div();
+                placeholder.style().refine(&refinement);
+                placeholder.into_any_element()
+            } else {
+                crate::video::VideoElement {
+                    id: element_id(id, behavior.key.clone()),
+                    keyed: behavior.key.is_some(),
+                    path,
+                    wanted: crate::video::Wanted {
+                        paused: behavior.paused,
+                        looping: behavior.looping.unwrap_or(true),
+                        seek: behavior.seek.clone(),
+                        area: (0, 0),
+                    },
+                    style: refinement,
+                    on_time: behavior.on_time,
+                    on_error: behavior.on_error,
+                    runtime: Rc::downgrade(runtime),
+                }
+                .into_any_element()
+            }
         }
         Component::Path {
             fill,
@@ -2852,6 +2885,8 @@ pub(in crate::materialize) fn resolve_ops(
                 "on_pinch" => behavior.on_pinch = Some(*id),
                 "on_resize" => behavior.on_resize = Some(*id),
                 "on_size_change" => behavior.on_size_change = Some(*id),
+                "on_time" => behavior.on_time = Some(*id),
+                "on_error" => behavior.on_error = Some(*id),
                 "on_change" => behavior.on_change = Some(*id),
                 "token" => behavior.token = Some(*id),
                 "on_token_click" => behavior.on_token_click = Some(*id),
@@ -3753,6 +3788,21 @@ fn apply_behavior(behavior: &mut Behavior, name: &str, args: &[Bridged]) {
         }
         "open_delay" => behavior.open_delay = milliseconds(args),
         "close_delay" => behavior.close_delay = milliseconds(args),
+        // HERDR: `video`.
+        "paused" => behavior.paused = flag.unwrap_or(true),
+        "looping" => behavior.looping = Some(flag.unwrap_or(true)),
+        "seek" => {
+            if let (Some(Bridged::Number(at)), Some(token)) = (args.first(), args.get(1))
+                && at.is_finite()
+            {
+                let token = match token {
+                    Bridged::Str(s) => format!("s:{s}"),
+                    Bridged::Number(n) => format!("n:{n}"),
+                    other => format!("{other:?}"),
+                };
+                behavior.seek = Some((at.max(0.0), token));
+            }
+        }
         _ => tracing::error!("unhandled component method `{name}` reached materialize"),
     }
 }

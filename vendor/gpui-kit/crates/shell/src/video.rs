@@ -1,0 +1,1599 @@
+//! HERDR: `video(path)`: a local video file played natively.
+//!
+//! ffprobe reads the stream and ffmpeg decodes it into BGRA frames the size the
+//! element is drawn at; the frames are shown on the element's own clock, so a
+//! slow script never drops one. Only local files are read: both programs get a
+//! `file:` URL and `-protocol_whitelist file`.
+//!
+//! Ownership: the element's state holds a [`Playback`], which holds a
+//! [`Decoder`] handle and nothing that blocks. Dropping it (the element is no
+//! longer drawn, the source changed, the video paused) tells the decoder's
+//! supervisor thread to stop and returns at once; the supervisor kills and
+//! reaps ffprobe and ffmpeg on its own thread. A paused, hidden or unloaded
+//! video has no decoder running.
+//!
+//! At most [`MAX_DECODERS`] decoders run per app. Another video waits, showing
+//! its last frame, until one stops.
+
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    rc::{Rc, Weak},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    App, Bounds, Corners, Global, IntoElement, Pixels, RenderImage, StyleRefinement, Task, Window,
+};
+use smallvec::smallvec;
+
+use crate::spec::CallbackId;
+
+/// How many decoders may run at once in one app.
+pub const MAX_DECODERS: usize = 4;
+/// Frames decoded ahead of the one shown.
+const QUEUE_FRAMES: usize = 5;
+/// The largest frame decoded, as an area: 1920x1080.
+const MAX_AREA: f64 = 1920.0 * 1080.0;
+const MAX_FPS: f64 = 60.0;
+const UNKNOWN_FPS: f64 = 30.0;
+/// `on_time` is reported at most this often while playing.
+const TIME_INTERVAL: Duration = Duration::from_millis(250);
+/// A resize restarts the decoder once the size has held this long.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
+// ---------------------------------------------------------------------------
+// Where files come from
+// ---------------------------------------------------------------------------
+
+/// Where `video(path)` reads from, set by the host.
+#[derive(Clone)]
+struct Sources {
+    /// Relative paths resolve here (the application root, like `image`).
+    root: PathBuf,
+    /// Whether an absolute path to a local file is allowed too.
+    local_files: bool,
+    tools: Tools,
+    /// Whether a decoder's wake repaints the view. Off only in tests: GPUI's
+    /// test scheduler refuses a wake from another thread.
+    wakes: bool,
+}
+
+impl Global for Sources {}
+
+#[derive(Clone, Debug)]
+struct Tools {
+    ffprobe: OsString,
+    ffmpeg: OsString,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self { ffprobe: "ffprobe".into(), ffmpeg: "ffmpeg".into() }
+    }
+}
+
+/// Lets `video(path)` read files under `root` (paths relative to it). A host
+/// that never calls this has no videos.
+pub fn set_root(cx: &mut App, root: PathBuf) {
+    let (tools, wakes) = cx.try_global::<Sources>().map_or((Tools::default(), true), |s| (s.tools.clone(), s.wakes));
+    cx.set_global(Sources { root, local_files: false, tools, wakes });
+}
+
+/// Also lets `video(path)` read any local file by its absolute path. For hosts
+/// whose scripts can already read the user's files.
+pub fn allow_local_files(cx: &mut App, root: PathBuf) {
+    set_root(cx, root);
+    cx.global_mut::<Sources>().local_files = true;
+}
+
+/// Test hook: the programs run instead of ffprobe and ffmpeg. The test draws
+/// by hand: decoders do not wake the view (see `Sources::wakes`).
+#[cfg(any(test, feature = "render-test-support"))]
+pub fn set_tools(cx: &mut App, ffprobe: impl Into<OsString>, ffmpeg: impl Into<OsString>) {
+    let tools = Tools { ffprobe: ffprobe.into(), ffmpeg: ffmpeg.into() };
+    let root = cx.try_global::<Sources>().map(|s| s.root.clone()).unwrap_or_default();
+    let local_files = cx.try_global::<Sources>().is_some_and(|s| s.local_files);
+    cx.set_global(Sources { root, local_files, tools, wakes: false });
+}
+
+/// The file a script's path names, or why it may not be read.
+fn resolve(root: &Path, local_files: bool, path: &str) -> Result<PathBuf, String> {
+    let given = Path::new(path);
+    let candidate = if given.is_absolute() {
+        if !local_files {
+            return Err(format!("video `{path}`: absolute paths are not allowed here"));
+        }
+        given.to_path_buf()
+    } else {
+        if root.as_os_str().is_empty() {
+            return Err("video is not available in this host".into());
+        }
+        if given.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(format!("video `{path}` is outside the application directory"));
+        }
+        root.join(given)
+    };
+    let real = candidate
+        .canonicalize()
+        .map_err(|error| format!("video `{path}`: {error}"))?;
+    if !given.is_absolute() && !local_files {
+        // A link inside the root must not lead out of it.
+        let root = root.canonicalize().map_err(|error| format!("video root: {error}"))?;
+        if !real.starts_with(&root) {
+            return Err(format!("video `{path}` is outside the application directory"));
+        }
+    }
+    if !real.is_file() {
+        return Err(format!("video `{path}` is not a file"));
+    }
+    Ok(real)
+}
+
+fn file_url(path: &Path) -> OsString {
+    let mut url = OsString::from("file:");
+    url.push(path.as_os_str());
+    url
+}
+
+// ---------------------------------------------------------------------------
+// Probing and sizing
+// ---------------------------------------------------------------------------
+
+/// What ffprobe said about the video stream.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Probe {
+    index: u32,
+    width: u32,
+    height: u32,
+    /// Sample aspect ratio, 1:1 when unknown.
+    sar: (u32, u32),
+    /// Whether the picture is turned a quarter (90 or 270 degrees).
+    quarter_turn: bool,
+    fps: Option<f64>,
+    duration: Option<f64>,
+}
+
+fn rational(value: Option<&serde_json::Value>, separator: char) -> Option<(f64, f64)> {
+    let (n, d) = value?.as_str()?.split_once(separator)?;
+    let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
+    (n > 0.0 && d > 0.0 && n.is_finite() && d.is_finite()).then_some((n, d))
+}
+
+fn seconds(value: Option<&serde_json::Value>) -> Option<f64> {
+    let value = value?;
+    let n = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())?;
+    (n.is_finite() && n > 0.0).then_some(n)
+}
+
+/// Reads `ffprobe -print_format json -show_streams -show_format` output.
+pub(crate) fn parse_probe(json: &[u8]) -> Result<Probe, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(json).map_err(|error| format!("unreadable ffprobe output: {error}"))?;
+    let stream = value["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|stream| {
+            stream["codec_type"] == "video" && stream["disposition"]["attached_pic"].as_i64() != Some(1)
+        })
+        .ok_or("the file has no video stream")?;
+    let dimension = |key: &str| stream[key].as_u64().filter(|n| *n > 0 && *n <= 1 << 16).map(|n| n as u32);
+    let (Some(width), Some(height)) = (dimension("width"), dimension("height")) else {
+        return Err("the video stream has no size".into());
+    };
+    let sar = rational(stream.get("sample_aspect_ratio"), ':')
+        .map(|(n, d)| (n as u32, d as u32))
+        .filter(|(n, d)| *n > 0 && *d > 0)
+        .unwrap_or((1, 1));
+    let rotation = stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|data| data["rotation"].as_f64())
+        .or_else(|| stream["tags"]["rotate"].as_str()?.trim().parse().ok())
+        .unwrap_or(0.0);
+    let quarter_turn = (rotation.round() as i64).rem_euclid(180) == 90;
+    let fps = rational(stream.get("avg_frame_rate"), '/').map(|(n, d)| n / d).filter(|fps| *fps >= 1.0);
+    let duration = seconds(stream.get("duration")).or_else(|| seconds(value["format"].get("duration")));
+    Ok(Probe {
+        index: stream["index"].as_u64().unwrap_or(0) as u32,
+        width,
+        height,
+        sar,
+        quarter_turn,
+        fps,
+        duration,
+    })
+}
+
+impl Probe {
+    /// The picture's size as shown: aspect ratio and rotation applied.
+    fn display(&self) -> (f64, f64) {
+        let w = self.width as f64 * self.sar.0 as f64 / self.sar.1 as f64;
+        let h = self.height as f64;
+        if self.quarter_turn { (h, w) } else { (w, h) }
+    }
+
+    fn rate(&self) -> f64 {
+        self.fps.unwrap_or(UNKNOWN_FPS).min(MAX_FPS)
+    }
+
+    /// The frame size to decode for a box of `area` device pixels: the
+    /// picture fitted inside it, never larger than the source, at most
+    /// [`MAX_AREA`], with even sides. `None` for an empty box.
+    pub(crate) fn output_size(&self, area: (u32, u32)) -> Option<(u32, u32)> {
+        if area.0 == 0 || area.1 == 0 {
+            return None;
+        }
+        let (dw, dh) = self.display();
+        let mut scale = (area.0 as f64 / dw).min(area.1 as f64 / dh).min(1.0);
+        let pixels = dw * dh * scale * scale;
+        if pixels > MAX_AREA {
+            scale *= (MAX_AREA / pixels).sqrt();
+        }
+        let even = |n: f64| ((n.floor() as u32) & !1).max(2);
+        Some((even(dw * scale), even(dh * scale)))
+    }
+}
+
+fn ffprobe_args(path: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_streams", "-show_format"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    args.push(file_url(path));
+    args
+}
+
+fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f64, verbose: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let mut push = |s: &str| args.push(s.into());
+    push("-nostdin");
+    push("-v");
+    // `verbose` names the hardware decoder ffmpeg picked; see `stats`.
+    push(if verbose { "verbose" } else { "error" });
+    push("-protocol_whitelist");
+    push("file");
+    push("-hwaccel");
+    push("auto");
+    push("-ss");
+    push(&format!("{start:.6}"));
+    push("-i");
+    args.push(file_url(path));
+    let mut push = |s: &str| args.push(s.into());
+    push("-map");
+    push(&format!("0:{}", probe.index));
+    push("-an");
+    push("-vf");
+    push(&format!("scale={}:{}:flags=bilinear,setsar=1,format=bgra", size.0, size.1));
+    push("-fps_mode");
+    push("cfr");
+    push("-r");
+    push(&format!("{fps}"));
+    push("-f");
+    push("rawvideo");
+    push("pipe:1");
+    args
+}
+
+// ---------------------------------------------------------------------------
+// The decoder
+// ---------------------------------------------------------------------------
+
+/// What a decoder sends, in order: frames, then at most one end.
+pub(crate) enum Message {
+    Frame(VideoFrame),
+    /// The file ended cleanly.
+    End,
+    /// Probing or decoding failed.
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct VideoFrame {
+    /// Seconds into the file.
+    pts: f64,
+    image: Arc<RenderImage>,
+}
+
+#[derive(Default)]
+pub(crate) struct DecoderShared {
+    probe: Mutex<Option<Probe>>,
+    /// The hardware decoder ffmpeg used, when stats are on.
+    hwaccel: Mutex<Option<String>>,
+    /// Set once both children have been reaped and the slot released.
+    reaped: AtomicBool,
+}
+
+/// The UI thread's handle on one decoder. Dropping it stops the decoder
+/// without waiting for it.
+pub(crate) struct Decoder {
+    frames: mpsc::Receiver<Message>,
+    control: mpsc::Sender<Control>,
+    shared: Arc<DecoderShared>,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // The receiver is dropped right after this, which also frees a reader
+        // blocked on a full queue.
+        let _ = self.control.send(Control::Cancel);
+    }
+}
+
+enum Control {
+    Cancel,
+    Probed(std::io::Result<Vec<u8>>),
+    Read(ReadEnd),
+}
+
+#[derive(Debug, PartialEq)]
+enum ReadEnd {
+    /// The pipe closed on a frame boundary.
+    Clean,
+    /// The pipe closed inside a frame.
+    Short,
+    /// The UI dropped its receiver.
+    Dropped,
+}
+
+pub(crate) struct DecodeRequest {
+    path: PathBuf,
+    probe: Option<Probe>,
+    start: f64,
+    /// The drawn box, in device pixels.
+    area: (u32, u32),
+    verbose: bool,
+}
+
+/// One running decoder's share of [`MAX_DECODERS`]; released when its
+/// supervisor has reaped its children.
+struct Slot;
+
+static SLOTS: Mutex<(usize, Vec<async_channel::Sender<()>>)> = Mutex::new((0, Vec::new()));
+
+impl Slot {
+    /// A slot, or `None` with `wake` called once one frees up.
+    fn acquire(wake: &async_channel::Sender<()>) -> Option<Slot> {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.0 < MAX_DECODERS {
+            slots.0 += 1;
+            Some(Slot)
+        } else {
+            // Asked again on every paint while waiting: wait once.
+            if !slots.1.iter().any(|waiting| waiting.same_channel(wake)) {
+                slots.1.push(wake.clone());
+            }
+            None
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let waiting = {
+            let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            slots.0 -= 1;
+            std::mem::take(&mut slots.1)
+        };
+        for wake in waiting {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
+impl Decoder {
+    /// Starts a decoder, or returns `None` while [`MAX_DECODERS`] are running
+    /// (`wake` is called when one stops).
+    fn spawn(tools: &Tools, request: DecodeRequest, wake: async_channel::Sender<()>) -> Option<Decoder> {
+        let slot = Slot::acquire(&wake)?;
+        let (frames_tx, frames) = mpsc::sync_channel(QUEUE_FRAMES);
+        let (control, control_rx) = mpsc::channel();
+        let shared = Arc::new(DecoderShared::default());
+        let job = Job {
+            tools: tools.clone(),
+            request,
+            frames: frames_tx,
+            control: control.clone(),
+            control_rx,
+            shared: shared.clone(),
+            wake,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("video-decoder".into())
+            .spawn(move || {
+                let shared = job.shared.clone();
+                supervise(job);
+                drop(slot);
+                shared.reaped.store(true, Ordering::Release);
+            });
+        if let Err(error) = spawned {
+            tracing::error!("video decoder thread did not start: {error}");
+        }
+        Some(Decoder { frames, control, shared })
+    }
+
+    fn try_recv(&self) -> Option<Message> {
+        match self.frames.try_recv() {
+            Ok(message) => Some(message),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Message::Failed("the video decoder stopped".into())),
+        }
+    }
+}
+
+struct Job {
+    tools: Tools,
+    request: DecodeRequest,
+    frames: mpsc::SyncSender<Message>,
+    control: mpsc::Sender<Control>,
+    control_rx: mpsc::Receiver<Control>,
+    shared: Arc<DecoderShared>,
+    wake: async_channel::Sender<()>,
+}
+
+/// Kills and reaps a child however the supervisor leaves.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Keeps the last lines a child wrote to stderr, and the hardware decoder
+/// ffmpeg names at `-v verbose`.
+fn drain_stderr(child: &mut Child, shared: Option<Arc<DecoderShared>>) -> Stderr {
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let mut thread = None;
+    if let Some(stderr) = child.stderr.take() {
+        let tail = tail.clone();
+        thread = std::thread::Builder::new().name("video-stderr".into()).spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if let Some(shared) = &shared
+                    && let Some(at) = line.find("Using auto hwaccel type ")
+                {
+                    let name = line[at + 24..].split_whitespace().next().unwrap_or("").to_owned();
+                    *shared.hwaccel.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
+                }
+                let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+                if tail.len() == 4 {
+                    tail.remove(0);
+                }
+                tail.push(line);
+            }
+        }).ok();
+    }
+    Stderr { tail, thread }
+}
+
+struct Stderr {
+    tail: Arc<Mutex<Vec<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The last thing a child that has exited wrote to stderr, or `fallback`.
+fn last_error(stderr: Stderr, fallback: String) -> String {
+    if let Some(thread) = stderr.thread {
+        let _ = thread.join();
+    }
+    let tail = stderr.tail.lock().unwrap_or_else(|e| e.into_inner());
+    tail.iter().rev().find(|line| !line.trim().is_empty()).cloned().unwrap_or(fallback)
+}
+
+fn supervise(job: Job) {
+    let Job { tools, request, frames, control, control_rx, shared, wake } = job;
+    let fail = |message: String| {
+        let _ = frames.try_send(Message::Failed(message));
+        let _ = wake.try_send(());
+    };
+
+    let probe = match request.probe {
+        Some(probe) => probe,
+        None => {
+            let child = Command::new(&tools.ffprobe)
+                .args(ffprobe_args(&request.path))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            let mut child = match child {
+                Ok(child) => Reaped(child),
+                Err(error) => return fail(format!("cannot run ffprobe: {error}")),
+            };
+            let tail = drain_stderr(&mut child.0, None);
+            let mut stdout = child.0.stdout.take().expect("piped");
+            let to_supervisor = control.clone();
+            let _ = std::thread::Builder::new().name("video-probe".into()).spawn(move || {
+                let mut out = Vec::new();
+                let result = stdout.read_to_end(&mut out).map(|_| out);
+                let _ = to_supervisor.send(Control::Probed(result));
+            });
+            let output = loop {
+                match control_rx.recv() {
+                    Ok(Control::Probed(output)) => break output,
+                    Ok(Control::Read(_)) => continue,
+                    Ok(Control::Cancel) | Err(_) => return,
+                }
+            };
+            let status = child.0.wait();
+            let probe = output
+                .map_err(|error| error.to_string())
+                .and_then(|out| match status {
+                    Ok(status) if status.success() => parse_probe(&out),
+                    _ => Err(last_error(tail, "ffprobe failed".into())),
+                });
+            match probe {
+                Ok(probe) => probe,
+                Err(error) => return fail(error),
+            }
+        }
+    };
+    *shared.probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe.clone());
+
+    let Some(size) = probe.output_size(request.area) else { return };
+    let fps = probe.rate();
+    let child = Command::new(&tools.ffmpeg)
+        .args(ffmpeg_args(&request.path, &probe, request.start, size, fps, request.verbose))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => Reaped(child),
+        Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
+    };
+    let tail = drain_stderr(&mut child.0, request.verbose.then(|| shared.clone()));
+    let mut stdout = child.0.stdout.take().expect("piped");
+    let reader_frames = frames.clone();
+    let reader_wake = wake.clone();
+    let start = request.start;
+    let to_supervisor = control.clone();
+    let _ = std::thread::Builder::new().name("video-reader".into()).spawn(move || {
+        let length = size.0 as usize * size.1 as usize * 4;
+        let mut index = 0u64;
+        let end = loop {
+            let mut buffer = vec![0u8; length];
+            let mut filled = 0;
+            while filled < length {
+                match stdout.read(&mut buffer[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            if filled == 0 {
+                break ReadEnd::Clean;
+            }
+            if filled < length {
+                break ReadEnd::Short;
+            }
+            let Some(image) = image::RgbaImage::from_raw(size.0, size.1, buffer) else {
+                break ReadEnd::Short;
+            };
+            let frame = VideoFrame {
+                pts: start + index as f64 / fps,
+                image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])),
+            };
+            if reader_frames.send(Message::Frame(frame)).is_err() {
+                break ReadEnd::Dropped;
+            }
+            if index == 0 {
+                let _ = reader_wake.try_send(());
+            }
+            index += 1;
+        };
+        let _ = to_supervisor.send(Control::Read(end));
+    });
+    let end = loop {
+        match control_rx.recv() {
+            Ok(Control::Read(end)) => break end,
+            Ok(Control::Probed(_)) => continue,
+            Ok(Control::Cancel) | Err(_) => return,
+        }
+    };
+    let status = child.0.wait();
+    match (end, status) {
+        (ReadEnd::Dropped, _) => {}
+        (ReadEnd::Clean, Ok(status)) if status.success() => {
+            if frames.send(Message::End).is_ok() {
+                let _ = wake.try_send(());
+            }
+        }
+        (end, status) => {
+            let fallback = match (end, status) {
+                (ReadEnd::Short, _) => "the video ended inside a frame".to_owned(),
+                (_, Ok(status)) => format!("ffmpeg failed ({status})"),
+                (_, Err(error)) => format!("ffmpeg failed: {error}"),
+            };
+            let message = last_error(tail, fallback);
+            if frames.send(Message::Failed(message)).is_ok() {
+                let _ = wake.try_send(());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Playback
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum State {
+    /// Waiting for the first frame of a decoder run.
+    Starting,
+    Playing,
+    Paused,
+    Ended,
+    Failed,
+}
+
+/// What the script asked for in this render.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Wanted {
+    pub(crate) paused: bool,
+    pub(crate) looping: bool,
+    pub(crate) seek: Option<(f64, String)>,
+    /// The drawn box in device pixels.
+    pub(crate) area: (u32, u32),
+}
+
+/// What one paint should do.
+#[derive(Default)]
+pub(crate) struct Step {
+    /// The frame to show, if any has been decoded.
+    pub(crate) image: Option<Arc<RenderImage>>,
+    /// Whether `image` was not shown before.
+    pub(crate) fresh: bool,
+    /// Paint again next frame.
+    pub(crate) animate: bool,
+    /// Report `(time, duration)` to `on_time`.
+    pub(crate) time: Option<(f64, Option<f64>)>,
+    /// Report to `on_error`.
+    pub(crate) error: Option<String>,
+}
+
+/// Debug counters, kept when `HERDR_VIDEO_STATS` is set.
+#[derive(Default)]
+struct Stats {
+    presented: u64,
+    skipped: u64,
+    repeated: u64,
+    uploads: u64,
+    upload_total: Duration,
+    upload_max: Duration,
+    starved: u64,
+    since: Option<Instant>,
+}
+
+fn stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HERDR_VIDEO_STATS").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
+
+/// One element's video, kept in its element state across frames.
+pub(crate) struct Playback {
+    /// The path the script gave; another path is another playback.
+    key: String,
+    source: Result<PathBuf, String>,
+    pub(crate) generation: u64,
+    state: State,
+    decoder: Option<Decoder>,
+    /// Where the next decoder run starts.
+    start: f64,
+    /// The box the running decoder was sized for.
+    decoder_area: (u32, u32),
+    /// The first decoded frame not yet due.
+    pending: Option<VideoFrame>,
+    /// The frame on screen: it outlives seeks, resizes and loops.
+    last: Option<VideoFrame>,
+    /// Frames this decoder run produced.
+    run_frames: u64,
+    /// `(instant, pts)` the clock runs from: the first presented frame.
+    anchor: Option<(Instant, f64)>,
+    probe: Option<Probe>,
+    seek_token: Option<String>,
+    error: Option<String>,
+    error_reported: bool,
+    reported: Option<(f64, Instant)>,
+    resize: Option<((u32, u32), Instant)>,
+    wake: async_channel::Sender<()>,
+    /// Cancels the task that repaints the view when a decoder wakes it.
+    _waker: Option<Task<()>>,
+    /// Deferred callbacks hold a weak reference and check it, so they never
+    /// reach a replaced playback.
+    pub(crate) alive: Rc<Cell<u64>>,
+    stats: Option<Stats>,
+}
+
+impl Playback {
+    pub(crate) fn new(key: String, source: Result<PathBuf, String>, wake: async_channel::Sender<()>, waker: Option<Task<()>>) -> Self {
+        let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
+        let (state, error) = match &source {
+            Ok(_) => (State::Starting, None),
+            Err(error) => (State::Failed, Some(error.clone())),
+        };
+        Self {
+            key,
+            source,
+            generation,
+            state,
+            decoder: None,
+            start: 0.0,
+            decoder_area: (0, 0),
+            pending: None,
+            last: None,
+            run_frames: 0,
+            anchor: None,
+            probe: None,
+            seek_token: None,
+            error,
+            error_reported: false,
+            reported: None,
+            resize: None,
+            wake,
+            _waker: waker,
+            alive: Rc::new(Cell::new(generation)),
+            stats: stats_enabled().then(Stats::default),
+        }
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    #[cfg(any(test, feature = "render-test-support"))]
+    pub(crate) fn state(&self) -> State {
+        self.state
+    }
+
+    fn rate(&self) -> f64 {
+        self.probe.as_ref().map_or(UNKNOWN_FPS, Probe::rate)
+    }
+
+    /// The picture's display aspect ratio, once known.
+    pub(crate) fn display(&self) -> Option<(f64, f64)> {
+        self.probe.as_ref().map(Probe::display)
+    }
+
+    fn media_time(&self, now: Instant) -> Option<f64> {
+        self.anchor.map(|(at, pts)| pts + now.saturating_duration_since(at).as_secs_f64())
+    }
+
+    /// Where the picture is: the shown frame's time, or where the next run
+    /// starts.
+    fn position(&self) -> f64 {
+        self.last.as_ref().map_or(self.start, |frame| frame.pts)
+    }
+
+    /// Starts over at `at`, keeping the frame on screen.
+    fn restart(&mut self, at: f64) {
+        self.decoder = None;
+        self.pending = None;
+        self.anchor = None;
+        self.run_frames = 0;
+        self.resize = None;
+        self.start = at.max(0.0);
+        self.state = State::Starting;
+    }
+
+    fn fail(&mut self, message: String) {
+        self.decoder = None;
+        self.pending = None;
+        self.anchor = None;
+        self.state = State::Failed;
+        self.error = Some(message);
+    }
+
+    fn present(&mut self, frame: VideoFrame, step: &mut Step) {
+        if step.fresh
+            && let Some(stats) = &mut self.stats
+        {
+            stats.skipped += 1;
+        }
+        self.last = Some(frame);
+        step.fresh = true;
+    }
+
+    /// Advances the playback to `now` for one paint.
+    ///
+    /// `spawn` starts a decoder (or answers `None` while none may start).
+    pub(crate) fn step(
+        &mut self,
+        wanted: &Wanted,
+        now: Instant,
+        spawn: &mut dyn FnMut(DecodeRequest, async_channel::Sender<()>) -> Option<Decoder>,
+    ) -> Step {
+        let mut step = Step::default();
+        let before = self.state;
+
+        if let Some((at, token)) = &wanted.seek
+            && self.seek_token.as_ref() != Some(token)
+        {
+            self.seek_token = Some(token.clone());
+            if !matches!(self.state, State::Failed) {
+                self.restart(*at);
+            }
+        }
+
+        match self.state {
+            State::Playing if wanted.paused => {
+                // Pause latches the frame shown; no decoder runs while paused.
+                self.start = self.position();
+                self.decoder = None;
+                self.pending = None;
+                self.anchor = None;
+                self.state = State::Paused;
+            }
+            State::Paused if !wanted.paused => {
+                let next = self.position() + 1.0 / self.rate();
+                self.restart(if self.last.is_some() { next } else { self.start });
+            }
+            _ => {}
+        }
+
+        let empty = wanted.area.0 == 0 || wanted.area.1 == 0;
+        if empty && matches!(self.state, State::Starting | State::Playing) {
+            // Nothing to draw into: stop decoding, start again from here.
+            let at = self.position();
+            self.restart(at);
+        }
+
+        if matches!(self.state, State::Starting | State::Playing) && !empty {
+            self.drain(wanted, now, &mut step);
+        }
+
+        // A resize restarts the decoder once the new size has held.
+        if self.state == State::Playing
+            && let Some(probe) = &self.probe
+        {
+            let differs = match (probe.output_size(wanted.area), probe.output_size(self.decoder_area)) {
+                (Some(new), Some(old)) => {
+                    let off = |a: u32, b: u32| (a as f64 - b as f64).abs() > b as f64 * 0.1;
+                    off(new.0, old.0) || off(new.1, old.1)
+                }
+                _ => false,
+            };
+            if !differs {
+                self.resize = None;
+            } else {
+                match self.resize {
+                    Some((area, since)) if area == wanted.area => {
+                        if now.duration_since(since) >= RESIZE_SETTLE {
+                            let at = self.media_time(now).unwrap_or_else(|| self.position());
+                            self.restart(at);
+                        }
+                    }
+                    _ => self.resize = Some((wanted.area, now)),
+                }
+            }
+        }
+
+        if self.state == State::Starting && self.decoder.is_none() && !empty
+            && let Ok(path) = &self.source
+        {
+            let request = DecodeRequest {
+                path: path.clone(),
+                probe: self.probe.clone(),
+                start: self.start,
+                area: wanted.area,
+                verbose: self.stats.is_some(),
+            };
+            self.decoder = spawn(request, self.wake.clone());
+            self.decoder_area = wanted.area;
+        }
+
+        if self.state == State::Playing {
+            step.animate = true;
+            if let Some(stats) = &mut self.stats {
+                stats.since.get_or_insert(now);
+                if !step.fresh {
+                    stats.repeated += 1;
+                    if self.pending.is_none() {
+                        stats.starved += 1;
+                    }
+                }
+            }
+        }
+        if step.fresh
+            && let Some(stats) = &mut self.stats
+        {
+            stats.presented += 1;
+        }
+
+        if let Some(error) = &self.error
+            && !self.error_reported
+        {
+            self.error_reported = true;
+            step.error = Some(error.clone());
+        }
+
+        // `on_time`: when the time changes, at most every TIME_INTERVAL while
+        // playing, and at once when playback stops.
+        if self.last.is_some() {
+            let time = self.position();
+            let due = match self.reported {
+                None => true,
+                Some((reported, _)) if reported == time => false,
+                Some((_, at)) => self.state != State::Playing || before != self.state || now.duration_since(at) >= TIME_INTERVAL,
+            };
+            if due {
+                self.reported = Some((time, now));
+                step.time = Some((time, self.probe.as_ref().and_then(|p| p.duration)));
+            }
+        }
+
+        step.image = self.last.as_ref().map(|frame| frame.image.clone());
+        step
+    }
+
+    fn drain(&mut self, wanted: &Wanted, now: Instant, step: &mut Step) {
+        loop {
+            let message = match self.pending.take() {
+                Some(frame) => Message::Frame(frame),
+                None => match self.decoder.as_ref().and_then(Decoder::try_recv) {
+                    Some(message) => {
+                        if self.probe.is_none()
+                            && let Some(decoder) = &self.decoder
+                        {
+                            self.probe = decoder.shared.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        }
+                        if let Message::Frame(_) = message {
+                            self.run_frames += 1;
+                        }
+                        message
+                    }
+                    None => return,
+                },
+            };
+            match message {
+                Message::Frame(frame) => match self.media_time(now) {
+                    None => {
+                        // The clock starts on the first frame shown, so a slow
+                        // start never skips the beginning.
+                        self.anchor = Some((now, frame.pts));
+                        self.present(frame, step);
+                        if wanted.paused {
+                            self.start = self.position();
+                            self.decoder = None;
+                            self.state = State::Paused;
+                            return;
+                        }
+                        self.state = State::Playing;
+                    }
+                    Some(time) => {
+                        // Half a frame early is on time: the paint lands on
+                        // the nearest frame rather than always the older one.
+                        if frame.pts <= time + 0.5 / self.rate() {
+                            self.present(frame, step);
+                        } else {
+                            self.pending = Some(frame);
+                            return;
+                        }
+                    }
+                },
+                Message::End => {
+                    if wanted.looping && self.run_frames > 0 {
+                        self.restart(0.0);
+                    } else if self.run_frames == 0 && self.last.is_none() {
+                        self.fail("the video has no frames".into());
+                    } else {
+                        self.decoder = None;
+                        self.anchor = None;
+                        self.state = State::Ended;
+                    }
+                    return;
+                }
+                Message::Failed(message) => {
+                    self.fail(message);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_upload(&mut self, took: Duration, now: Instant) {
+        let hwaccel = self.decoder.as_ref().and_then(|d| d.shared.hwaccel.lock().ok()?.clone());
+        let Some(stats) = &mut self.stats else { return };
+        stats.uploads += 1;
+        stats.upload_total += took;
+        stats.upload_max = stats.upload_max.max(took);
+        if let Some(since) = stats.since
+            && now.duration_since(since) >= Duration::from_secs(2)
+        {
+            tracing::info!(
+                "video {}: presented {} skipped {} repeated {} starved {} upload avg {:?} max {:?} hwaccel {} over {:?}",
+                self.key,
+                stats.presented,
+                stats.skipped,
+                stats.repeated,
+                stats.starved,
+                stats.upload_total / stats.uploads.max(1) as u32,
+                stats.upload_max,
+                hwaccel.as_deref().unwrap_or("none"),
+                now.duration_since(since),
+            );
+            *stats = Stats { since: Some(now), ..Stats::default() };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The element
+// ---------------------------------------------------------------------------
+
+/// The element `video(path)` materializes to.
+pub(crate) struct VideoElement {
+    pub(crate) id: gpui::ElementId,
+    /// Whether the script gave the element an id of its own.
+    pub(crate) keyed: bool,
+    pub(crate) path: String,
+    pub(crate) wanted: Wanted,
+    pub(crate) style: StyleRefinement,
+    pub(crate) on_time: Option<CallbackId>,
+    pub(crate) on_error: Option<CallbackId>,
+    pub(crate) runtime: Weak<crate::ShellRuntime>,
+}
+
+impl IntoElement for VideoElement {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for VideoElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let mut style = gpui::Style::default();
+        gpui::Refineable::refine(&mut style, &self.style);
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self, id: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App,
+    ) {
+        let Some(id) = id else { return };
+        let scale = window.scale_factor();
+        let area = (
+            (f32::from(bounds.size.width) * scale).round().max(0.0) as u32,
+            (f32::from(bounds.size.height) * scale).round().max(0.0) as u32,
+        );
+        self.wanted.area = area;
+        let view = window.current_view();
+        let (step, alive, generation) = window.with_element_state::<Playback, _>(id, |playback, window| {
+            let mut playback = match playback {
+                Some(playback) if playback.key() == self.path => playback,
+                // Another source under the same id starts from nothing.
+                _ => new_playback(&self.path, self.keyed, view, window, cx),
+            };
+            let tools = cx.try_global::<Sources>().map(|s| s.tools.clone()).unwrap_or_default();
+            let step = playback.step(&self.wanted, Instant::now(), &mut |request, wake| {
+                Decoder::spawn(&tools, request, wake)
+            });
+            if let Some(image) = &step.image {
+                let size = image.size(0);
+                let (w, h) = playback
+                    .display()
+                    .unwrap_or((f64::from(size.width.0), f64::from(size.height.0)));
+                let (bw, bh) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
+                let fit = (bw / w).min(bh / h);
+                let drawn = gpui::size(gpui::px((w * fit) as f32), gpui::px((h * fit) as f32));
+                let origin = bounds.origin
+                    + gpui::point((bounds.size.width - drawn.width) / 2.0, (bounds.size.height - drawn.height) / 2.0);
+                let drawn = Bounds::new(origin, drawn);
+                let started = Instant::now();
+                if let Err(error) = window.paint_image(drawn, drawn, Corners::default(), image.clone(), 0, false) {
+                    tracing::warn!("video frame not painted: {error}");
+                }
+                if step.fresh {
+                    playback.record_upload(started.elapsed(), Instant::now());
+                }
+            }
+            let out = (step, Rc::downgrade(&playback.alive), playback.generation);
+            (out, playback)
+        });
+
+        if step.animate {
+            window.request_animation_frame();
+        }
+
+        let runtime = self.runtime.clone();
+        let current = move |alive: &Weak<Cell<u64>>| alive.upgrade().is_some_and(|alive| alive.get() == generation);
+        if let Some(message) = step.error {
+            match self.on_error {
+                Some(callback) => {
+                    let (runtime, alive) = (runtime.clone(), alive.clone());
+                    window.defer(cx, move |window, cx| {
+                        if current(&alive)
+                            && let Some(runtime) = runtime.upgrade()
+                        {
+                            runtime.dispatch_video_error(callback, &message, window, cx);
+                        }
+                    });
+                }
+                None => tracing::warn!("video `{}`: {message}", self.path),
+            }
+        }
+        if let (Some((time, duration)), Some(callback)) = (step.time, self.on_time) {
+            window.defer(cx, move |window, cx| {
+                if current(&alive)
+                    && let Some(runtime) = runtime.upgrade()
+                {
+                    runtime.dispatch_video_time(callback, time, duration, window, cx);
+                }
+            });
+        }
+    }
+}
+
+fn new_playback(path: &str, keyed: bool, view: gpui::EntityId, window: &mut Window, cx: &mut App) -> Playback {
+    let source = if !keyed {
+        Err("video(path) needs .id(name)".to_owned())
+    } else {
+        match cx.try_global::<Sources>() {
+            Some(sources) => resolve(&sources.root, sources.local_files, path),
+            None => Err("video is not available in this host".to_owned()),
+        }
+    };
+    let (wake, woken) = async_channel::bounded::<()>(1);
+    // The first frame (also of a seek, also while paused), the end and a free
+    // decoder slot repaint the view, which otherwise waits for its next frame.
+    let waker = cx.try_global::<Sources>().is_none_or(|s| s.wakes).then(|| {
+        window.spawn(cx, async move |cx| {
+            while woken.recv().await.is_ok() {
+                if cx.update(|_, cx| cx.notify(view)).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    Playback::new(path.to_owned(), source, wake, waker)
+}
+
+/// The video element's checks, run by the app's own `cargo test` (this crate
+/// is outside its workspace): see `video_*` in `src/mods/render_tests.rs`.
+#[cfg(any(test, feature = "render-test-support"))]
+#[doc(hidden)]
+#[allow(clippy::missing_panics_doc)]
+pub mod checks {
+    use super::*;
+
+    /// A scratch directory, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "gpui-shell-video-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn probe(json: &str) -> Probe {
+        parse_probe(json.as_bytes()).unwrap()
+    }
+
+    const CLIP: &str = r#"{"streams":[
+        {"index":0,"codec_type":"video","width":1280,"height":720,"sample_aspect_ratio":"1:1",
+         "avg_frame_rate":"60/1","duration":"2.000000","disposition":{"attached_pic":0}}],
+        "format":{"duration":"2.1"}}"#;
+
+    pub fn probe_reads_the_first_real_video_stream() {
+        let p = probe(r#"{"streams":[
+            {"index":0,"codec_type":"audio"},
+            {"index":1,"codec_type":"video","width":64,"height":64,"disposition":{"attached_pic":1}},
+            {"index":2,"codec_type":"video","width":720,"height":576,"sample_aspect_ratio":"16:15",
+             "avg_frame_rate":"0/0","side_data_list":[{"rotation":-90}]}],
+            "format":{"duration":"3.5"}}"#);
+        assert_eq!(p.index, 2);
+        assert_eq!(p.sar, (16, 15));
+        assert!(p.quarter_turn);
+        assert_eq!(p.fps, None);
+        assert_eq!(p.rate(), UNKNOWN_FPS);
+        assert_eq!(p.duration, Some(3.5));
+        assert_eq!(p.display(), (576.0, 768.0));
+        assert!(parse_probe(br#"{"streams":[{"codec_type":"audio"}]}"#).is_err());
+        let unknown = probe(r#"{"streams":[{"index":0,"codec_type":"video","width":8,"height":8,"sample_aspect_ratio":"0:1","tags":{"rotate":"180"}}],"format":{}}"#);
+        assert_eq!((unknown.sar, unknown.quarter_turn, unknown.duration), ((1, 1), false, None));
+    }
+
+    pub fn output_fits_the_box_and_never_grows() {
+        let p = probe(CLIP);
+        assert_eq!(p.rate(), 60.0);
+        assert_eq!(p.output_size((640, 640)), Some((640, 360)));
+        assert_eq!(p.output_size((4000, 4000)), Some((1280, 720)));
+        assert_eq!(p.output_size((0, 300)), None);
+        assert_eq!(p.output_size((333, 1000)), Some((332, 186)));
+        let big = Probe { width: 3840, height: 2160, ..p };
+        let (w, h) = big.output_size((3840, 2160)).unwrap();
+        assert!(w as f64 * h as f64 <= MAX_AREA && w % 2 == 0 && h % 2 == 0, "{w}x{h}");
+    }
+
+    pub fn decoding_reads_only_local_files() {
+        let p = probe(CLIP);
+        let args: Vec<String> = ffmpeg_args(Path::new("/v/a b.mp4"), &p, 1.5, (640, 360), 60.0, false)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        let at = |s: &str| args.iter().position(|a| a == s).unwrap();
+        assert_eq!(args[at("-protocol_whitelist") + 1], "file");
+        assert!(at("-protocol_whitelist") < at("-i"));
+        assert_eq!(args[at("-i") + 1], "file:/v/a b.mp4");
+        assert_eq!(args[at("-ss") + 1], "1.500000");
+        assert!(args.contains(&"scale=640:360:flags=bilinear,setsar=1,format=bgra".to_owned()));
+        let probe_args: Vec<_> = ffprobe_args(Path::new("/v/x.mp4")).into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(probe_args.last().unwrap(), "file:/v/x.mp4");
+        assert!(probe_args.windows(2).any(|w| w == ["-protocol_whitelist", "file"]));
+    }
+
+    pub fn paths_stay_where_the_host_allows() {
+        let dir = TempDir::new();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(root.join("mods/a.mp4"), b"x").unwrap();
+        let outside = dir.path().join("outside.mp4");
+        std::fs::write(&outside, b"x").unwrap();
+        assert!(resolve(&root, false, "mods/a.mp4").is_ok());
+        assert!(resolve(&root, false, "../outside.mp4").is_err());
+        assert!(resolve(&root, false, outside.to_str().unwrap()).is_err());
+        assert!(resolve(&root, true, outside.to_str().unwrap()).is_ok());
+        assert!(resolve(&root, true, "mods").is_err(), "a directory is not a video");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link.mp4")).unwrap();
+            assert!(resolve(&root, false, "link.mp4").is_err());
+        }
+    }
+
+    // -- The state machine, with decoders the test feeds by hand. --
+
+    struct Fake {
+        frames: mpsc::SyncSender<Message>,
+        started: f64,
+    }
+
+    fn frame(pts: f64) -> VideoFrame {
+        let image = image::RgbaImage::from_raw(2, 2, vec![0; 16]).unwrap();
+        VideoFrame { pts, image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])) }
+    }
+
+    struct Harness {
+        playback: Playback,
+        fakes: Vec<Fake>,
+        probe: Probe,
+        wanted: Wanted,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let (wake, _) = async_channel::bounded(1);
+            let mut probe = probe(CLIP);
+            probe.fps = Some(10.0);
+            Self {
+                playback: Playback::new("a.mp4".into(), Ok("/a.mp4".into()), wake, None),
+                fakes: Vec::new(),
+                probe,
+                wanted: Wanted { looping: true, area: (100, 100), ..Wanted::default() },
+            }
+        }
+
+        fn step(&mut self, now: Instant) -> Step {
+            let (fakes, probe) = (&mut self.fakes, self.probe.clone());
+            self.playback.step(&self.wanted, now, &mut |request, _| {
+                let (frames_tx, frames) = mpsc::sync_channel(64);
+                let (control, _) = mpsc::channel();
+                let shared = Arc::new(DecoderShared::default());
+                *shared.probe.lock().unwrap() = Some(probe.clone());
+                fakes.push(Fake { frames: frames_tx, started: request.start });
+                Some(Decoder { frames, control, shared })
+            })
+        }
+
+        fn send(&self, message: Message) {
+            let _ = self.fakes.last().unwrap().frames.send(message);
+        }
+
+        fn shown(&self) -> Option<f64> {
+            self.playback.last.as_ref().map(|f| f.pts)
+        }
+    }
+
+    pub fn two_frames_play_on_the_clock_from_the_first_frame_shown() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        assert!(h.step(t0).image.is_none());
+        assert_eq!(h.fakes.len(), 1);
+        // A slow start: the first frame arrives a second later and still shows.
+        h.send(Message::Frame(frame(0.0)));
+        h.send(Message::Frame(frame(0.1)));
+        let t1 = t0 + Duration::from_secs(1);
+        let s = h.step(t1);
+        assert!(s.fresh && s.animate);
+        assert_eq!(h.shown(), Some(0.0));
+        assert_eq!(h.playback.state(), State::Playing);
+        let s = h.step(t1 + Duration::from_millis(20));
+        assert!(!s.fresh, "the second frame is not due yet");
+        assert_eq!(h.shown(), Some(0.0));
+        let s = h.step(t1 + Duration::from_millis(100));
+        assert!(s.fresh);
+        assert_eq!(h.shown(), Some(0.1));
+    }
+
+    pub fn a_late_paint_shows_the_newest_due_frame() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..4 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(310));
+        assert_eq!(h.shown(), Some(0.3));
+    }
+
+    pub fn pausing_stops_the_decoder_and_resumes_after_the_shown_frame() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        h.send(Message::Frame(frame(0.0)));
+        h.send(Message::Frame(frame(0.1)));
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(100));
+        h.wanted.paused = true;
+        let s = h.step(t0 + Duration::from_millis(500));
+        assert_eq!(h.playback.state(), State::Paused);
+        assert!(h.playback.decoder.is_none() && !s.animate);
+        assert_eq!(h.shown(), Some(0.1), "the paused frame stays");
+        h.wanted.paused = false;
+        h.step(t0 + Duration::from_secs(5));
+        assert_eq!(h.fakes.len(), 2);
+        assert!((h.fakes[1].started - 0.2).abs() < 1e-9);
+        assert_eq!(h.shown(), Some(0.1), "still shown until the next frame");
+    }
+
+    pub fn a_paused_seek_shows_its_frame_and_stops_decoding() {
+        let mut h = Harness::new();
+        h.wanted.paused = true;
+        h.wanted.seek = Some((1.5, "a".into()));
+        let t0 = Instant::now();
+        h.step(t0);
+        assert_eq!(h.fakes[0].started, 1.5);
+        h.send(Message::Frame(frame(1.5)));
+        let s = h.step(t0);
+        assert!(s.fresh);
+        assert_eq!(s.time.map(|t| t.0), Some(1.5));
+        assert_eq!(h.playback.state(), State::Paused);
+        assert!(h.playback.decoder.is_none());
+        // The same token is not applied twice.
+        h.step(t0 + Duration::from_secs(1));
+        assert_eq!(h.fakes.len(), 1);
+        h.wanted.seek = Some((0.5, "b".into()));
+        h.step(t0 + Duration::from_secs(1));
+        assert_eq!(h.fakes.len(), 2);
+        assert_eq!(h.fakes[1].started, 0.5);
+        assert_eq!(h.shown(), Some(1.5), "the old frame shows until the new one");
+    }
+
+    pub fn truncated_input_fails_once_and_never_respawns() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        h.send(Message::Frame(frame(0.0)));
+        h.send(Message::Failed("the video ended inside a frame".into()));
+        let s = h.step(t0);
+        assert_eq!(s.error.as_deref(), Some("the video ended inside a frame"));
+        assert_eq!(h.playback.state(), State::Failed);
+        let s = h.step(t0 + Duration::from_secs(1));
+        assert!(s.error.is_none() && !s.animate);
+        assert!(s.image.is_some(), "the last frame stays");
+        assert_eq!(h.fakes.len(), 1);
+    }
+
+    pub fn looping_restarts_after_the_tail_and_not_looping_ends() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        h.send(Message::Frame(frame(0.0)));
+        h.send(Message::Frame(frame(0.1)));
+        h.send(Message::End);
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(30));
+        assert_eq!(h.fakes.len(), 1, "the tail frame is not due yet");
+        h.step(t0 + Duration::from_millis(100));
+        assert_eq!(h.shown(), Some(0.1));
+        assert_eq!(h.fakes.len(), 2);
+        assert_eq!(h.fakes[1].started, 0.0);
+
+        h.wanted.looping = false;
+        h.send(Message::Frame(frame(0.0)));
+        h.send(Message::End);
+        h.step(t0 + Duration::from_millis(200));
+        let s = h.step(t0 + Duration::from_millis(300));
+        assert_eq!(h.playback.state(), State::Ended);
+        assert!(!s.animate && s.image.is_some());
+        assert_eq!(h.fakes.len(), 2);
+    }
+
+    pub fn an_empty_looping_file_fails_instead_of_respawning() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        h.send(Message::End);
+        let s = h.step(t0);
+        assert_eq!(h.playback.state(), State::Failed);
+        assert!(s.error.is_some());
+        assert_eq!(h.fakes.len(), 1);
+    }
+
+    pub fn time_reports_are_throttled_and_deduplicated() {
+        let mut h = Harness::new();
+        h.probe.fps = Some(60.0);
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..30 {
+            h.send(Message::Frame(frame(i as f64 / 60.0)));
+        }
+        let mut reports = 0;
+        for ms in (0..=480).step_by(16) {
+            reports += h.step(t0 + Duration::from_millis(ms)).time.is_some() as u32;
+        }
+        assert!((2..=3).contains(&reports), "{reports}");
+        h.wanted.paused = true;
+        assert!(h.step(t0 + Duration::from_millis(500)).time.is_some(), "pausing reports at once");
+        let quiet = (0..5).filter(|i| h.step(t0 + Duration::from_secs(1 + i)).time.is_some()).count();
+        assert_eq!(quiet, 0, "a paused video does not report the same time again");
+    }
+
+    // -- Real threads, with shell scripts standing in for ffprobe and ffmpeg. --
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> OsString {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.into_os_string()
+    }
+
+    #[cfg(unix)]
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: &str) -> bool {
+        // A zombie still has a /proc entry; it counts as alive until reaped.
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn dropping_a_decoder_with_a_full_queue_returns_at_once_and_reaps_ffmpeg() {
+        let dir = TempDir::new();
+        let pids = dir.path().join("pid");
+        let tools = Tools {
+            ffprobe: script(dir.path(), "ffprobe", &format!("echo '{}'", CLIP.replace('\n', " "))),
+            ffmpeg: script(dir.path(), "ffmpeg", &format!("echo $$ > {}\nexec cat /dev/zero", pids.display())),
+        };
+        let (wake, _woken) = async_channel::bounded(1);
+        let request = DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false };
+        let decoder = Decoder::spawn(&tools, request, wake).unwrap();
+        wait_for("a frame", || decoder.frames.try_recv().is_ok());
+        let shared = decoder.shared.clone();
+        wait_for("ffmpeg's pid", || std::fs::read_to_string(&pids).is_ok_and(|s| s.ends_with('\n')));
+        let pid = std::fs::read_to_string(&pids).unwrap().trim().to_owned();
+        // Let the queue fill so the reader blocks on it.
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(decoder);
+        assert!(started.elapsed() < Duration::from_millis(20), "{:?}", started.elapsed());
+        wait_for("the supervisor to reap", || shared.reaped.load(Ordering::Acquire));
+        assert!(!alive(&pid), "ffmpeg {pid} was not reaped");
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn dropping_a_decoder_while_probing_reaps_ffprobe() {
+        let dir = TempDir::new();
+        let pids = dir.path().join("pid");
+        let tools = Tools {
+            ffprobe: script(dir.path(), "ffprobe", &format!("echo $$ > {}\nexec sleep 30", pids.display())),
+            ffmpeg: script(dir.path(), "ffmpeg", "exit 1"),
+        };
+        let (wake, _woken) = async_channel::bounded(1);
+        let request = DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false };
+        let decoder = Decoder::spawn(&tools, request, wake).unwrap();
+        let shared = decoder.shared.clone();
+        wait_for("ffprobe's pid", || std::fs::read_to_string(&pids).is_ok_and(|s| s.ends_with('\n')));
+        let pid = std::fs::read_to_string(&pids).unwrap().trim().to_owned();
+        let started = Instant::now();
+        drop(decoder);
+        assert!(started.elapsed() < Duration::from_millis(20));
+        wait_for("the supervisor to reap", || shared.reaped.load(Ordering::Acquire));
+        assert!(!alive(&pid), "ffprobe {pid} was not reaped");
+    }
+
+    #[cfg(unix)]
+    pub fn a_clean_end_and_a_short_read_are_told_apart() {
+        let dir = TempDir::new();
+        let frame_bytes = 64 * 36 * 4;
+        let run = |ffmpeg: OsString| {
+            let tools = Tools { ffprobe: "unused".into(), ffmpeg };
+            let (wake, woken) = async_channel::bounded(1);
+            let request = DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), verbose: false };
+            let decoder = Decoder::spawn(&tools, request, wake).unwrap();
+            let mut frames = 0;
+            loop {
+                match decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message") {
+                    Message::Frame(_) => {
+                        if frames == 0 {
+                            wait_for("the first frame's wake", || woken.try_recv().is_ok());
+                        }
+                        frames += 1;
+                    }
+                    Message::End => return (frames, None),
+                    Message::Failed(message) => return (frames, Some(message)),
+                }
+            }
+        };
+        let clean = script(dir.path(), "clean", &format!("head -c {} /dev/zero", frame_bytes * 2));
+        assert_eq!(run(clean), (2, None));
+        let short = script(dir.path(), "short", &format!("head -c {} /dev/zero", frame_bytes * 2 + 10));
+        assert_eq!(run(short).0, 2);
+        let failing = script(dir.path(), "failing", &format!("head -c {frame_bytes} /dev/zero; echo 'bad input' >&2; exit 1"));
+        assert_eq!(run(failing), (1, Some("bad input".to_owned())));
+    }
+}
