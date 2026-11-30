@@ -1072,7 +1072,7 @@ export default class extends kit.View {
     let ffmpeg = tool("ffmpeg", &format!("echo $$ >> '{}'\nexec cat /dev/zero", pids.display()));
     let root = fixture.0.clone();
     cx.update(|cx| {
-        gpui_shell::video::set_root(cx, root);
+        gpui_shell::video::allow_local_files(cx, root);
         gpui_shell::video::set_tools(cx, ffprobe, ffmpeg);
     });
     let notes = Rc::new(RefCell::new(Vec::new()));
@@ -1155,7 +1155,7 @@ echo "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":64,\"height\
 esac"#, pids.display(), 64 * 36 * 4));
     let root = fixture.0.clone();
     cx.update(|cx| {
-        gpui_shell::video::set_root(cx, root);
+        gpui_shell::video::allow_local_files(cx, root);
         gpui_shell::video::set_tools(cx, ffprobe, ffmpeg);
     });
     let notes = Rc::new(RefCell::new(Vec::new()));
@@ -1196,4 +1196,68 @@ esac"#, pids.display(), 64 * 36 * 4));
         assert!(Instant::now() < until, "the unloaded video's decoder {b} still runs");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// HERDR fork: videos clipped out of view hold no decoder, so a visible one
+/// starts even with four hidden beside it; an unknown duration is `null`.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_mod_video_out_of_view_leaves_decoders_to_the_visible_one(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.update(gpui_shell::init);
+    let fixture = Fixture::new(r#"
+import { View, div, video } from "gpui-kit";
+import { note } from "fixture";
+export default class extends View {
+  render() {
+    const players = [0, 1, 2, 3, 4].map(i => video("clip.mp4").id("v" + i).w(64).h(36)
+      .absolute().left(i < 4 ? 4000 : 0).top(0)
+      .on_time((t, duration) => note(i, duration === null ? 1 : 0)));
+    return div().relative().w(200).h(100).overflow_hidden().children(players);
+  }
+}"#);
+    std::fs::write(fixture.0.join("clip.mp4"), b"x").unwrap();
+    let tool = |name: &str, body: &str| {
+        let path = fixture.0.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // No duration anywhere in the probe.
+    let ffprobe = tool("ffprobe", r#"echo '{"streams":[{"index":0,"codec_type":"video","width":64,"height":36,"avg_frame_rate":"30/1"}],"format":{}}'"#);
+    let pids = fixture.0.join("pids");
+    let ffmpeg = tool("ffmpeg", &format!("echo $$ >> '{}'\nexec cat /dev/zero", pids.display()));
+    let root = fixture.0.clone();
+    cx.update(|cx| {
+        gpui_shell::video::allow_local_files(cx, root);
+        gpui_shell::video::set_tools(cx, ffprobe, ffmpeg);
+    });
+    let notes = Rc::new(RefCell::new(Vec::new()));
+    let calls = notes.clone();
+    gpui_shell::policy::set_default(Policy::new().with_host_module(
+        HostModule::new("fixture").function("note", move |a| {
+            calls.borrow_mut().push((a.number(0)?, a.number(1)?));
+            Ok(HostValue::Null)
+        })
+    ).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    let until = Instant::now() + Duration::from_secs(10);
+    while notes.borrow().is_empty() {
+        assert!(Instant::now() < until, "the visible video never started");
+        std::thread::sleep(Duration::from_millis(10));
+        visual.update(|window, cx| { window.refresh(); window.draw(cx).clear(cx) });
+        visual.run_until_parked();
+    }
+    assert_eq!(notes.borrow()[0], (4.0, 1.0), "the visible one, with a null duration");
+    assert!(notes.borrow().iter().all(|(i, _)| *i == 4.0), "{:?}", notes.borrow());
+    let decoders = std::fs::read_to_string(&pids).unwrap_or_default().lines().count();
+    assert_eq!(decoders, 1, "only the visible video decodes");
+    let root = window.update(cx, |mounted, _, _| mounted.0.clone()).unwrap();
+    window.update(cx, |_, window, cx| {
+        runtime.close_now(&root, Instant::now() + Duration::from_millis(50), window, cx);
+        window.remove_window();
+    }).unwrap();
+    cx.run_until_parked();
 }

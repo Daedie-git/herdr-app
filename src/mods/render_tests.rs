@@ -1733,7 +1733,7 @@ video_checks!(
     probe_reads_the_first_real_video_stream,
     output_fits_the_box_and_never_grows,
     decoding_reads_only_local_files,
-    paths_stay_where_the_host_allows,
+    paths_are_checked_lexically_then_on_the_decoder_thread,
     two_frames_play_on_the_clock_from_the_first_frame_shown,
     a_late_paint_shows_the_newest_due_frame,
     pausing_stops_the_decoder_and_resumes_after_the_shown_frame,
@@ -1742,6 +1742,15 @@ video_checks!(
     looping_restarts_after_the_tail_and_not_looping_ends,
     an_empty_looping_file_fails_instead_of_respawning,
     a_seek_past_the_end_loops_to_the_start,
+    a_seek_past_the_end_not_looping_shows_the_last_frame,
+    a_seek_made_while_hidden_applies_once_shown,
+    a_hidden_video_decodes_nothing_and_goes_on_once_shown,
+    the_last_frame_shows_its_whole_duration_before_a_loop,
+    removed_waiting_videos_leave_the_wait_list,
+    #[cfg(target_os = "linux")]
+    a_cancel_is_heard_after_a_child_closes_its_output,
+    #[cfg(unix)]
+    real_files_fail_when_damaged_and_play_from_their_start,
     a_resize_restarts_the_decoder_once_the_size_holds,
     time_reports_are_throttled_and_deduplicated,
     #[cfg(target_os = "linux")]
