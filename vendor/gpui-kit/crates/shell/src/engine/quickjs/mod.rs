@@ -4298,6 +4298,11 @@ impl ShellRuntime {
         );
         let result = self.with_js(|ctx| {
             let handler = entry.value.clone().restore(ctx)?;
+            // `null`, not `undefined`, for an unknown duration.
+            let duration = match duration {
+                Some(duration) => rquickjs::Value::new_number(ctx.clone(), duration),
+                None => rquickjs::Value::new_null(ctx.clone()),
+            };
             handler.call::<_, ()>((time, duration, context_object(ctx, ContextBinding::Call(generation))?))
         });
         if let Err(error) = result {
