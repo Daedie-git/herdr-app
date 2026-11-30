@@ -197,6 +197,8 @@ fn main() {
             }
             settings::note_fonts(cx.text_system().all_font_names());
             settings::load_home_fonts(cx);
+            // Mods read the user's files already: `video(path)` may play any local file.
+            gpui_shell::video::allow_local_files(cx, mods::app_dir());
             mods::init(cx);
             // Not restarted for it: the update goes in when the app quits.
             cx.on_app_quit(|cx| {

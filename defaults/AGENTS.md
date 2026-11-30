@@ -960,6 +960,14 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every
   mod showing it, including images that were missing or invalid on first load.
+- Videos play natively (ffmpeg on the PATH, no sound): `video(path).id("v")`
+  from `gpui-kit`, with a path like `image`'s or an absolute local file.
+  `.paused(bool)`, `.looping(bool)` (default true), `.seek(seconds, token)`
+  (applied once per new token), `.on_time((t, duration, cx) => ...)` (at
+  most 4 a second; `duration` may be null) and `.on_error((message, cx) =>
+  ...)`. The picture fits the box, keeping its aspect. A paused or hidden
+  video decodes nothing; at most 4 decode at once. Older Herdr lacks it:
+  `import * as kit from "gpui-kit"` and `kit.video?.(...)`.
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
   Terminals' `picker`, `peek`, and `pane` (an
