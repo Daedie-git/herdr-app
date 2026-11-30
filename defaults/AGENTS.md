@@ -965,8 +965,9 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `.paused(bool)`, `.looping(bool)` (default true), `.seek(seconds, token)`
   (applied once per new token), `.on_time((t, duration, cx) => ...)` (at
   most 4 a second; `duration` may be null) and `.on_error((message, cx) =>
-  ...)`. The picture fits the box, keeping its aspect. A paused or hidden
-  video decodes nothing; at most 4 decode at once. Older Herdr lacks it:
+  ...)`. The picture fits the box, keeping its aspect. A paused video, or
+  one clipped out of view or in a hidden window, decodes nothing; at most 4
+  decode at once. A seek past the end shows the last frame. Older Herdr lacks it:
   `import * as kit from "gpui-kit"` and `kit.video?.(...)`.
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,

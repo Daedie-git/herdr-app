@@ -2155,13 +2155,15 @@ const ELEMENTS: &str = r#"
   export function image(path: string): NativeElement;
 
   /**
-   * HERDR: a local video file, played natively with ffmpeg (no sound). The path
-   * is relative to the application's directory, like `image`, or absolute where
-   * the host allows local files (Herdr does). Needs `.id(name)`. The picture
-   * keeps its aspect ratio, centered in the element's box. Control it with
-   * `paused`, `looping` and `seek`; hear it with `on_time` and `on_error`. At
-   * most 4 videos decode at once; another waits on its last frame. Older hosts
-   * lack it: `import * as kit from "gpui-kit"; kit.video?.(path)`.
+   * HERDR: a local video file, played natively with ffmpeg (no sound). Only in
+   * hosts that let scripts read local files (Herdr); elsewhere it reports an
+   * error. The path is absolute or relative to the application's directory, like
+   * `image`. Needs `.id(name)`. The picture keeps its aspect ratio, centered in
+   * the element's box. Control it with `paused`, `looping` and `seek`; hear it
+   * with `on_time` and `on_error`. A paused video, or one clipped out of view or
+   * in a window not shown, decodes nothing. At most 4 videos decode at once;
+   * another waits on its last frame. Older hosts lack it:
+   * `import * as kit from "gpui-kit"; kit.video?.(path)`.
    */
   export function video(path: string): NativeElement;
 
