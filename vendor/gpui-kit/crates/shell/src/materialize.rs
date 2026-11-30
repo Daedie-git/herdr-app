@@ -1550,22 +1550,27 @@ fn materialize_component(
                 placeholder.style().refine(&refinement);
                 placeholder.into_any_element()
             } else {
-                crate::video::VideoElement {
-                    id: element_id(id, behavior.key.clone()),
-                    keyed: behavior.key.is_some(),
-                    path,
-                    wanted: crate::video::Wanted {
-                        paused: behavior.paused,
-                        looping: behavior.looping.unwrap_or(true),
-                        seek: behavior.seek.clone(),
-                        area: (0, 0),
-                    },
-                    style: refinement,
-                    on_time: behavior.on_time,
-                    on_error: behavior.on_error,
-                    runtime: Rc::downgrade(runtime),
-                }
-                .into_any_element()
+                // The div paints the script's style, opacity and visibility
+                // included, the way it does for every other element.
+                let mut frame = div();
+                frame.style().refine(&refinement);
+                frame
+                    .child(crate::video::VideoElement {
+                        id: element_id(id, behavior.key.clone()),
+                        keyed: behavior.key.is_some(),
+                        path,
+                        wanted: crate::video::Wanted {
+                            paused: behavior.paused,
+                            looping: behavior.looping.unwrap_or(true),
+                            seek: behavior.seek.clone(),
+                            area: (0, 0),
+                            visible: false,
+                        },
+                        on_time: behavior.on_time,
+                        on_error: behavior.on_error,
+                        runtime: Rc::downgrade(runtime),
+                    })
+                    .into_any_element()
             }
         }
         Component::Path {

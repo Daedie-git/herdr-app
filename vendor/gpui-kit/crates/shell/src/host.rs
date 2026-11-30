@@ -334,11 +334,9 @@ fn run(arguments: Arguments, components: crate::FrozenComponentRegistry, brand: 
         .unwrap_or_else(|_| arguments.directory.clone());
 
     gpui_platform::application()
-        .with_assets(AppAssets::new(asset_root.clone()))
+        .with_assets(AppAssets::new(asset_root))
         .run(move |cx| {
             crate::init_with_components(cx, &components);
-            // HERDR: `video(path)` reads from the application directory only.
-            crate::video::set_root(cx, asset_root);
             install_palette(cx);
 
             if arguments.is_development() {
