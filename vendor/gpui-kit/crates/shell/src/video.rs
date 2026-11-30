@@ -988,9 +988,11 @@ impl Playback {
                     }
                 },
                 Message::End => {
-                    if wanted.looping && self.run_frames > 0 {
+                    // A run that started past the last frame (a seek to the
+                    // end) loops too; only a file with no frames at all fails.
+                    if wanted.looping && (self.run_frames > 0 || self.start > 0.0) {
                         self.restart(0.0);
-                    } else if self.run_frames == 0 && self.last.is_none() {
+                    } else if self.run_frames == 0 && self.last.is_none() && self.start == 0.0 {
                         self.fail("the video has no frames".into());
                     } else {
                         self.decoder = None;
@@ -1476,6 +1478,50 @@ pub mod checks {
         assert_eq!(h.fakes.len(), 1);
     }
 
+    pub fn a_seek_past_the_end_loops_to_the_start() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.wanted.seek = Some((9.0, "end".into()));
+        h.step(t0);
+        h.send(Message::End);
+        h.step(t0);
+        assert_eq!(h.playback.state(), State::Starting);
+        assert_eq!(h.fakes.len(), 2);
+        assert_eq!(h.fakes[1].started, 0.0);
+        // Not looping, the same seek ends without an error.
+        let mut h = Harness::new();
+        h.wanted.looping = false;
+        h.wanted.seek = Some((9.0, "end".into()));
+        h.step(t0);
+        h.send(Message::End);
+        let s = h.step(t0);
+        assert_eq!(h.playback.state(), State::Ended);
+        assert!(s.error.is_none());
+    }
+
+    pub fn a_resize_restarts_the_decoder_once_the_size_holds() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..20 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        // Within 10%: never restarts.
+        h.wanted.area = (95, 95);
+        h.step(t0 + Duration::from_millis(10));
+        h.step(t0 + Duration::from_millis(400));
+        assert_eq!(h.fakes.len(), 1);
+        h.wanted.area = (50, 50);
+        h.step(t0 + Duration::from_millis(500));
+        h.step(t0 + Duration::from_millis(600));
+        assert_eq!(h.fakes.len(), 1, "not before the size has held");
+        h.step(t0 + Duration::from_millis(700));
+        assert_eq!(h.fakes.len(), 2);
+        assert!((h.fakes[1].started - 0.7).abs() < 0.01, "{}", h.fakes[1].started);
+        assert!(h.playback.last.is_some(), "the old frame shows meanwhile");
+    }
+
     pub fn time_reports_are_throttled_and_deduplicated() {
         let mut h = Harness::new();
         h.probe.fps = Some(60.0);
@@ -1515,6 +1561,20 @@ pub mod checks {
         }
     }
 
+    /// A decoder, once one of [`MAX_DECODERS`] is free: other tests in this
+    /// process may hold them.
+    #[cfg(unix)]
+    fn spawn_waiting(tools: &Tools, request: impl Fn() -> DecodeRequest, wake: async_channel::Sender<()>) -> Decoder {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(decoder) = Decoder::spawn(tools, request(), wake.clone()) {
+                return decoder;
+            }
+            assert!(Instant::now() < until, "no decoder slot came free");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[cfg(unix)]
     fn alive(pid: &str) -> bool {
         // A zombie still has a /proc entry; it counts as alive until reaped.
@@ -1530,8 +1590,8 @@ pub mod checks {
             ffmpeg: script(dir.path(), "ffmpeg", &format!("echo $$ > {}\nexec cat /dev/zero", pids.display())),
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false };
-        let decoder = Decoder::spawn(&tools, request, wake).unwrap();
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false };
+        let decoder = spawn_waiting(&tools, request, wake);
         wait_for("a frame", || decoder.frames.try_recv().is_ok());
         let shared = decoder.shared.clone();
         wait_for("ffmpeg's pid", || std::fs::read_to_string(&pids).is_ok_and(|s| s.ends_with('\n')));
@@ -1540,7 +1600,8 @@ pub mod checks {
         std::thread::sleep(Duration::from_millis(50));
         let started = Instant::now();
         drop(decoder);
-        assert!(started.elapsed() < Duration::from_millis(20), "{:?}", started.elapsed());
+        // Not waiting on the reader or the child, which would take seconds.
+        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
         wait_for("the supervisor to reap", || shared.reaped.load(Ordering::Acquire));
         assert!(!alive(&pid), "ffmpeg {pid} was not reaped");
     }
@@ -1554,14 +1615,14 @@ pub mod checks {
             ffmpeg: script(dir.path(), "ffmpeg", "exit 1"),
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false };
-        let decoder = Decoder::spawn(&tools, request, wake).unwrap();
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false };
+        let decoder = spawn_waiting(&tools, request, wake);
         let shared = decoder.shared.clone();
         wait_for("ffprobe's pid", || std::fs::read_to_string(&pids).is_ok_and(|s| s.ends_with('\n')));
         let pid = std::fs::read_to_string(&pids).unwrap().trim().to_owned();
         let started = Instant::now();
         drop(decoder);
-        assert!(started.elapsed() < Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
         wait_for("the supervisor to reap", || shared.reaped.load(Ordering::Acquire));
         assert!(!alive(&pid), "ffprobe {pid} was not reaped");
     }
@@ -1573,8 +1634,8 @@ pub mod checks {
         let run = |ffmpeg: OsString| {
             let tools = Tools { ffprobe: "unused".into(), ffmpeg };
             let (wake, woken) = async_channel::bounded(1);
-            let request = DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), verbose: false };
-            let decoder = Decoder::spawn(&tools, request, wake).unwrap();
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), verbose: false };
+            let decoder = spawn_waiting(&tools, request, wake);
             let mut frames = 0;
             loop {
                 match decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message") {

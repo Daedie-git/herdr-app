@@ -1741,6 +1741,8 @@ video_checks!(
     truncated_input_fails_once_and_never_respawns,
     looping_restarts_after_the_tail_and_not_looping_ends,
     an_empty_looping_file_fails_instead_of_respawning,
+    a_seek_past_the_end_loops_to_the_start,
+    a_resize_restarts_the_decoder_once_the_size_holds,
     time_reports_are_throttled_and_deduplicated,
     #[cfg(target_os = "linux")]
     dropping_a_decoder_with_a_full_queue_returns_at_once_and_reaps_ffmpeg,
