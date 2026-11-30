@@ -1040,3 +1040,160 @@ export default class extends View {
     cx.run_until_parked();
     window.update(cx, |_, window, _| window.remove_window()).unwrap();
 }
+
+/// HERDR fork: a mod plays a `video`, hears its time after paint, pauses (which
+/// stops the decoder) and unloads. Shell scripts stand in for ffprobe and ffmpeg.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_mod_video_reports_time_pauses_and_unloads_without_a_decoder_left(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.update(gpui_shell::init);
+    let fixture = Fixture::new(r#"
+import * as kit from "gpui-kit";
+import { note } from "fixture";
+export default class extends kit.View {
+  init() { this.paused = false; }
+  render() {
+    return kit.div().size_full().child(
+      kit.video?.("clip.mp4").id("clip").w(64).h(36).paused(this.paused)
+        .on_time((t, duration, cx) => { note(t, duration ?? -1); this.paused = true; cx.notify(); })
+        .on_error((message) => note(-1, -1, message)));
+  }
+}"#);
+    std::fs::write(fixture.0.join("clip.mp4"), b"not read by the fake tools").unwrap();
+    let tool = |name: &str, body: &str| {
+        let path = fixture.0.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let ffprobe = tool("ffprobe", r#"echo '{"streams":[{"index":0,"codec_type":"video","width":64,"height":36,"avg_frame_rate":"30/1","duration":"2.0"}],"format":{}}'"#);
+    let pids = fixture.0.join("pids");
+    let ffmpeg = tool("ffmpeg", &format!("echo $$ >> '{}'\nexec cat /dev/zero", pids.display()));
+    let root = fixture.0.clone();
+    cx.update(|cx| {
+        gpui_shell::video::set_root(cx, root);
+        gpui_shell::video::set_tools(cx, ffprobe, ffmpeg);
+    });
+    let notes = Rc::new(RefCell::new(Vec::new()));
+    let calls = notes.clone();
+    gpui_shell::policy::set_default(Policy::new().with_host_module(
+        HostModule::new("fixture").function("note", move |a| {
+            calls.borrow_mut().push((a.number(0)?, a.number(1)?, a.string(2).ok().map(str::to_owned)));
+            Ok(HostValue::Null)
+        })
+    ).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    let until = Instant::now() + Duration::from_secs(10);
+    while notes.borrow().is_empty() {
+        assert!(Instant::now() < until, "no time update");
+        std::thread::sleep(Duration::from_millis(10));
+        visual.update(|window, cx| { window.refresh(); window.draw(cx).clear(cx) });
+        visual.run_until_parked();
+    }
+    assert_eq!(notes.borrow()[0], (0.0, 2.0, None), "the first frame's time, after paint");
+
+    let alive = |pid: &str| Path::new(&format!("/proc/{pid}")).exists();
+    let decoders = || std::fs::read_to_string(&pids).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+    // The handler paused it: the next paint drops the decoder and the
+    // supervisor kills and reaps ffmpeg.
+    visual.update(|window, cx| { window.refresh(); window.draw(cx).clear(cx) });
+    let until = Instant::now() + Duration::from_secs(5);
+    while decoders().iter().any(|pid| alive(pid)) {
+        assert!(Instant::now() < until, "a paused video still has a decoder: {:?}", decoders());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(decoders().len(), 1);
+
+    let root = window.update(cx, |mounted, _, _| mounted.0.clone()).unwrap();
+    window.update(cx, |_, window, cx| {
+        runtime.close_now(&root, Instant::now() + Duration::from_millis(50), window, cx);
+        window.remove_window();
+    }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(decoders().len(), 1, "unloading a paused video starts nothing");
+    assert!(notes.borrow().iter().all(|(_, _, error)| error.is_none()), "{:?}", notes.borrow());
+}
+
+/// HERDR fork: another source under the same video id starts over. Nothing of
+/// the first file (its queued frames, its time, its decoder) reaches the second,
+/// (The view is drawn by hand: GPUI's test scheduler refuses the decoder's
+/// wake from another thread.)
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_mod_video_source_swap_under_one_id_starts_over(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.update(gpui_shell::init);
+    let fixture = Fixture::new(r#"
+import * as kit from "gpui-kit";
+import { note } from "fixture";
+export default class extends kit.View {
+  init() { this.source = "a.mp4"; }
+  render() {
+    return kit.video("" + this.source).id("clip").w(64).h(36)
+      .on_time((t, duration, cx) => { note(t, duration); this.source = "b.mp4"; cx.notify(); });
+  }
+}"#);
+    for name in ["a.mp4", "b.mp4"] {
+        std::fs::write(fixture.0.join(name), b"x").unwrap();
+    }
+    let tool = |name: &str, body: &str| {
+        let path = fixture.0.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let ffprobe = tool("ffprobe", r#"case "$*" in *a.mp4*) d=2 ;; *) d=5 ;; esac
+echo "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":64,\"height\":36,\"avg_frame_rate\":\"30/1\",\"duration\":\"$d\"}],\"format\":{}}""#);
+    let pids = fixture.0.join("pids");
+    // `a` keeps decoding (frames are always waiting); `b` gives one frame.
+    let ffmpeg = tool("ffmpeg", &format!(r#"case "$*" in
+  *a.mp4*) echo "a $$" >> '{0}'; exec cat /dev/zero ;;
+  *) echo "b $$" >> '{0}'; head -c {1} /dev/zero; sleep 30 ;;
+esac"#, pids.display(), 64 * 36 * 4));
+    let root = fixture.0.clone();
+    cx.update(|cx| {
+        gpui_shell::video::set_root(cx, root);
+        gpui_shell::video::set_tools(cx, ffprobe, ffmpeg);
+    });
+    let notes = Rc::new(RefCell::new(Vec::new()));
+    let calls = notes.clone();
+    gpui_shell::policy::set_default(Policy::new().with_host_module(
+        HostModule::new("fixture").function("note", move |a| {
+            calls.borrow_mut().push((a.number(0)?, a.number(1)?));
+            Ok(HostValue::Null)
+        })
+    ).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    let until = Instant::now() + Duration::from_secs(10);
+    while notes.borrow().len() < 2 {
+        assert!(Instant::now() < until, "only {:?}", notes.borrow());
+        std::thread::sleep(Duration::from_millis(10));
+        visual.update(|window, cx| { window.refresh(); window.draw(cx).clear(cx) });
+        visual.run_until_parked();
+    }
+    assert_eq!(notes.borrow()[..2], [(0.0, 2.0), (0.0, 5.0)]);
+    let alive = |pid: &str| Path::new(&format!("/proc/{pid}")).exists();
+    let a = std::fs::read_to_string(&pids).unwrap().lines().find_map(|l| l.strip_prefix("a ").map(str::to_owned)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while alive(&a) {
+        assert!(Instant::now() < until, "the first source's decoder {a} still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let root = window.update(cx, |mounted, _, _| mounted.0.clone()).unwrap();
+    window.update(cx, |_, window, cx| {
+        runtime.close_now(&root, Instant::now() + Duration::from_millis(50), window, cx);
+        window.remove_window();
+    }).unwrap();
+    cx.run_until_parked();
+    let b = std::fs::read_to_string(&pids).unwrap().lines().find_map(|l| l.strip_prefix("b ").map(str::to_owned)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while alive(&b) {
+        assert!(Instant::now() < until, "the unloaded video's decoder {b} still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

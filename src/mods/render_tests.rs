@@ -1716,3 +1716,36 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
 }
+
+// HERDR fork: the `video` element's own checks. They live in gpui-shell, which
+// is outside this workspace, so this test binary runs them.
+macro_rules! video_checks {
+    ($($(#[$attr:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$attr])*
+        #[test]
+        fn $name() {
+            gpui_shell::video::checks::$name();
+        }
+    )*};
+}
+
+video_checks!(
+    probe_reads_the_first_real_video_stream,
+    output_fits_the_box_and_never_grows,
+    decoding_reads_only_local_files,
+    paths_stay_where_the_host_allows,
+    two_frames_play_on_the_clock_from_the_first_frame_shown,
+    a_late_paint_shows_the_newest_due_frame,
+    pausing_stops_the_decoder_and_resumes_after_the_shown_frame,
+    a_paused_seek_shows_its_frame_and_stops_decoding,
+    truncated_input_fails_once_and_never_respawns,
+    looping_restarts_after_the_tail_and_not_looping_ends,
+    an_empty_looping_file_fails_instead_of_respawning,
+    time_reports_are_throttled_and_deduplicated,
+    #[cfg(target_os = "linux")]
+    dropping_a_decoder_with_a_full_queue_returns_at_once_and_reaps_ffmpeg,
+    #[cfg(target_os = "linux")]
+    dropping_a_decoder_while_probing_reaps_ffprobe,
+    #[cfg(unix)]
+    a_clean_end_and_a_short_read_are_told_apart,
+);
