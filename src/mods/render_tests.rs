@@ -1733,7 +1733,7 @@ video_checks!(
     probe_reads_the_first_real_video_stream,
     output_fits_the_box_and_never_grows,
     decoding_reads_only_local_files,
-    paths_are_checked_lexically_then_on_the_decoder_thread,
+    paths_are_resolved_lexically,
     two_frames_play_on_the_clock_from_the_first_frame_shown,
     a_late_paint_shows_the_newest_due_frame,
     pausing_stops_the_decoder_and_resumes_after_the_shown_frame,
@@ -1747,9 +1747,7 @@ video_checks!(
     a_hidden_video_decodes_nothing_and_goes_on_once_shown,
     the_last_frame_shows_its_whole_duration_before_a_loop,
     removed_waiting_videos_leave_the_wait_list,
-    each_run_checks_its_file_once_shown,
-    #[cfg(unix)]
-    checks_of_one_path_are_shared,
+    a_result_from_a_released_run_is_discarded,
     turning_looping_off_before_the_loop_shows_stays_on_the_last_frame,
     a_picture_fits_its_box_centered,
     #[cfg(unix)]
