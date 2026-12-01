@@ -946,7 +946,12 @@ fn exit_or_cancel(child: &mut Child, control: &mpsc::Receiver<Control>, deadline
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Exit::TimedOut;
+            // It may have exited while this waited.
+            return match child.try_wait() {
+                Ok(Some(status)) => Exit::Status(Ok(status)),
+                Ok(None) => Exit::TimedOut,
+                Err(error) => Exit::Status(Err(error)),
+            };
         }
     }
 }
@@ -4228,17 +4233,16 @@ pub mod checks {
         let _ = control.send(Control::Cancel);
         assert!(cancelled(&control_rx));
 
-        // Through a decoder, dropped once its GPU attempt is over or around its
-        // deadline. A fallback launch is wrong only when the drop came before
-        // the decoder could decide on it: the GPU attempt failing after the
-        // drop, or the drop before its deadline.
+        // Through a decoder, dropped around its GPU attempt's deadline, or
+        // before that attempt fails (with a deadline far off). A fallback
+        // launch is wrong only when the drop came before the decoder could
+        // decide on it: the drop before the deadline, or before the failure.
         let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new();
         let (trace, dropped) = (dir.path().join("trace"), dir.path().join("dropped"));
         let startup = Duration::from_millis(150);
         let failing = format!("exec 1>&-; while [ ! -e {} ]; do sleep 0.002; done; exit 1", dropped.display());
-        let mut decided = 0;
-        for (name, gpu) in [("linger", "exec 1>&-"), ("fail", failing.as_str())] {
+        for (name, gpu, startup) in [("linger", "exec 1>&-", startup), ("fail", failing.as_str(), Duration::from_secs(30))] {
             let ffmpeg = script(dir.path(), name, &format!(
                 "case \"$*\" in *\"-hwaccel cuda\"*) echo gpu >> {0}; {gpu} ;; *) echo software >> {0} ;; esac\nexec sleep 2",
                 trace.display()
@@ -4254,7 +4258,9 @@ pub mod checks {
                 let decoder = spawn_waiting(&tools, request, wake);
                 let shared = decoder.shared.clone();
                 wait_for("the GPU attempt", || trace.exists());
-                if let Some(wait) = (spawned + startup).checked_duration_since(Instant::now() + Duration::from_millis(early)) {
+                if name == "linger"
+                    && let Some(wait) = (spawned + startup).checked_duration_since(Instant::now() + Duration::from_millis(early))
+                {
                     std::thread::sleep(wait);
                 }
                 drop(decoder);
@@ -4263,13 +4269,11 @@ pub mod checks {
                 wait_for("the slot", || shared.released.load(Ordering::Acquire));
                 std::thread::sleep(Duration::from_millis(50));
                 if name == "fail" || before_deadline {
-                    decided += 1;
                     assert_eq!(std::fs::read_to_string(&trace).unwrap(), "gpu\n", "{name}: launched after the drop ({early} ms early)");
                 }
                 *GPU_COOLDOWN.lock().unwrap() = None;
                 CUDA_OFF.store(false, Ordering::Relaxed);
             }
         }
-        assert!(decided > 6, "no drop came before the deadline");
     }
 }
