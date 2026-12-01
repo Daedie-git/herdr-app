@@ -1747,6 +1747,11 @@ video_checks!(
     a_hidden_video_decodes_nothing_and_goes_on_once_shown,
     the_last_frame_shows_its_whole_duration_before_a_loop,
     removed_waiting_videos_leave_the_wait_list,
+    no_decoder_starts_before_the_file_check_passes,
+    turning_looping_off_before_the_loop_shows_stays_on_the_last_frame,
+    a_picture_fits_its_box_centered,
+    #[cfg(unix)]
+    a_tail_search_sends_only_the_last_frame,
     #[cfg(target_os = "linux")]
     a_cancel_is_heard_after_a_child_closes_its_output,
     #[cfg(unix)]
