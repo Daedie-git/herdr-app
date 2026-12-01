@@ -142,12 +142,56 @@ pub(crate) struct Probe {
     sar: (u32, u32),
     /// Whether the picture is turned a quarter (90 or 270 degrees).
     quarter_turn: bool,
-    /// Whether the GPU chain shows it as the ordinary one does: 4:2:0 chroma
-    /// (the GPU chain works in NV12, which would drop finer chroma) and no
-    /// turn or flip (ffmpeg does not apply those to frames on the GPU).
-    gpu_ok: bool,
+    /// How the GPU chain shows it as the ordinary one does, or `None` when it
+    /// cannot (4:2:2 and other chroma, an odd turn).
+    gpu: Option<GpuChain>,
     fps: Option<f64>,
     duration: Option<f64>,
+}
+
+/// The GPU chain for one picture.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GpuChain {
+    /// The format on the GPU and downloaded: NV12 for 4:2:0 (10-bit becomes
+    /// 8-bit there), YUV 4:4:4 to keep full chroma.
+    format: &'static str,
+    /// The flags for the CPU conversion to BGRA (no resize is left to it).
+    /// `fast_bilinear` alone blurs 4:4:4 chroma; with `full_chroma_int` it is
+    /// within a level of an exact conversion.
+    convert: &'static str,
+    /// The turn or flip of the display matrix, applied to the small BGRA
+    /// frame: ffmpeg does not apply it to frames on the GPU.
+    transform: &'static str,
+}
+
+/// The filters that show a picture as its display matrix says, as ffmpeg's
+/// own autorotation picks them; `None` for a turn that is not a quarter.
+fn display_transform(matrix: &[i64]) -> Option<&'static str> {
+    let [m0, m1, _, m3, m4, ..] = *matrix else { return Some("") };
+    let (m0, m1, m3, m4) = (m0 as f64, m1 as f64, m3 as f64, m4 as f64);
+    let (s0, s1) = (m0.hypot(m3), m1.hypot(m4));
+    if s0 == 0.0 || s1 == 0.0 {
+        return None;
+    }
+    let mut theta = (m1 / s1).atan2(m0 / s0).to_degrees().round();
+    theta -= 360.0 * (theta / 360.0 + 0.9 / 360.0).floor();
+    let near = |angle: f64| (theta - angle).abs() < 1.0;
+    Some(if near(90.0) {
+        if m3 > 0.0 { "transpose=cclock_flip" } else { "transpose=clock" }
+    } else if near(180.0) {
+        match (m0 < 0.0, m4 < 0.0) {
+            (true, true) => "hflip,vflip",
+            (true, false) => "hflip",
+            (false, true) => "vflip",
+            (false, false) => "",
+        }
+    } else if near(270.0) {
+        if m3 < 0.0 { "transpose=clock_flip" } else { "transpose=cclock" }
+    } else if near(0.0) {
+        if m4 < 0.0 { "vflip" } else { "" }
+    } else {
+        return None;
+    })
 }
 
 fn rational(value: Option<&serde_json::Value>, separator: char) -> Option<(f64, f64)> {
@@ -191,22 +235,30 @@ pub(crate) fn parse_probe(json: &[u8]) -> Result<Probe, String> {
         .unwrap_or(0.0);
     let quarter_turn = (rotation.round() as i64).rem_euclid(180) == 90;
     // A flip has a rotation of 0: only the whole matrix tells.
-    const IDENTITY: [i64; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
-    let transformed = (rotation.round() as i64).rem_euclid(360) != 0
-        || stream["side_data_list"].as_array().into_iter().flatten().any(|data| {
-            data["displaymatrix"].as_str().is_some_and(|matrix| {
-                let numbers: Vec<i64> = matrix
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .flat_map(|(_, row)| row.split_whitespace().map(|n| n.parse().unwrap_or(i64::MIN)))
-                    .collect();
-                numbers != IDENTITY
-            })
-        });
-    let chroma_420 = stream["pix_fmt"].as_str().is_some_and(|format| {
-        format.contains("420") || ["nv12", "nv21", "p010le", "p016le"].contains(&format)
+    let matrix: Option<Vec<i64>> = stream["side_data_list"].as_array().into_iter().flatten().find_map(|data| {
+        let matrix = data["displaymatrix"].as_str()?;
+        matrix
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .flat_map(|(_, row)| row.split_whitespace().map(|n| n.parse::<i64>().ok()))
+            .collect::<Option<Vec<_>>>()
+            .filter(|numbers| numbers.len() == 9)
     });
-    let gpu_ok = chroma_420 && !transformed;
+    let transform = match matrix {
+        Some(matrix) => display_transform(&matrix),
+        // Turned with no matrix to say how: the ordinary chain.
+        None if (rotation.round() as i64).rem_euclid(360) != 0 => None,
+        None => Some(""),
+    };
+    let pix_fmt = stream["pix_fmt"].as_str().unwrap_or("");
+    let chroma = if pix_fmt.contains("420") || ["nv12", "nv21", "p010le", "p016le"].contains(&pix_fmt) {
+        Some(("nv12", "fast_bilinear"))
+    } else if pix_fmt.starts_with("yuv444") || pix_fmt.starts_with("yuvj444") {
+        Some(("yuv444p", "fast_bilinear+full_chroma_int"))
+    } else {
+        None
+    };
+    let gpu = chroma.zip(transform).map(|((format, convert), transform)| GpuChain { format, convert, transform });
     let fps = rational(stream.get("avg_frame_rate"), '/').map(|(n, d)| n / d).filter(|fps| *fps >= 1.0);
     let duration = seconds(stream.get("duration")).or_else(|| seconds(value["format"].get("duration")));
     Ok(Probe {
@@ -215,7 +267,7 @@ pub(crate) fn parse_probe(json: &[u8]) -> Result<Probe, String> {
         height,
         sar,
         quarter_turn,
-        gpu_ok,
+        gpu,
         fps,
         duration,
     })
@@ -272,14 +324,17 @@ fn ffprobe_args(path: &Path) -> Vec<OsString> {
 
 /// The GPU resize to `size`: halving first while the picture is at least
 /// twice as large, since one large step on the GPU aliases fine detail.
-fn gpu_scale(probe: &Probe, size: (u32, u32)) -> String {
+/// The resize happens before the turn: a quarter-turned picture is resized to
+/// the turned output size.
+fn gpu_scale(probe: &Probe, size: (u32, u32), format: &str) -> String {
+    let size = if probe.quarter_turn { (size.1, size.0) } else { size };
     let (mut w, mut h) = (probe.width, probe.height);
     let mut steps = Vec::new();
     while w / 2 >= size.0 && h / 2 >= size.1 && (w / 2, h / 2) != size {
         (w, h) = ((w / 2) & !1, (h / 2) & !1);
-        steps.push(format!("scale_cuda={w}:{h}:format=nv12"));
+        steps.push(format!("scale_cuda={w}:{h}:format={format}"));
     }
-    steps.push(format!("scale_cuda={}:{}:format=nv12", size.0, size.1));
+    steps.push(format!("scale_cuda={}:{}:format={format}", size.0, size.1));
     steps.join(",")
 }
 
@@ -311,7 +366,8 @@ fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f6
     // A decode error fails the run: a damaged file must not look like its end.
     push("-xerror");
     if gpu {
-        for arg in ["-threads", "1", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"] {
+        // The turn is applied by the chain itself, after the download.
+        for arg in ["-threads", "1", "-noautorotate", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"] {
             push(arg);
         }
     } else {
@@ -330,10 +386,16 @@ fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f6
     push(&format!("0:{}", probe.index));
     push("-an");
     push("-vf");
-    if gpu {
-        // NV12 on the GPU (10-bit sources become 8-bit there), then only a
-        // conversion on the CPU.
-        push(&format!("{},hwdownload,format=nv12,scale=flags=fast_bilinear,setsar=1,format=bgra", gpu_scale(probe, size)));
+    if let (true, Some(chain)) = (gpu, &probe.gpu) {
+        // Resized on the GPU, then only a conversion on the CPU, then the turn
+        // or flip on the small frame (a flip right after the download would
+        // ask CUDA to copy into an upside-down buffer, which it refuses).
+        let GpuChain { format, convert, transform } = chain;
+        let transform = if transform.is_empty() { String::new() } else { format!(",{transform}") };
+        push(&format!(
+            "{},hwdownload,format={format},scale=flags={convert},setsar=1,format=bgra{transform}",
+            gpu_scale(probe, size, format)
+        ));
         push("-filter_threads");
         push("1");
     } else {
@@ -901,7 +963,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let fps = probe.rate();
     // GPU decoding first, where it may work; once more the ordinary way if it
     // fails before its first frame.
-    let gpu_first = request.gpu && probe.gpu_ok && !CUDA_OFF.load(Ordering::Relaxed);
+    let gpu_first = request.gpu && probe.gpu.is_some() && !CUDA_OFF.load(Ordering::Relaxed);
     // After a GPU attempt, software only: `Auto` could pick the failed GPU.
     let other = if gpu_first || request.software { Decode::Software } else { Decode::Auto };
     for (attempt, decode) in [(0u8, Decode::Gpu), (1u8, other)] {
@@ -3320,10 +3382,10 @@ pub mod checks {
         let mut p = probe(CLIP);
         p.width = 3840;
         p.height = 2160;
-        assert_eq!(gpu_scale(&p, (1280, 720)), "scale_cuda=1920:1080:format=nv12,scale_cuda=1280:720:format=nv12");
-        assert_eq!(gpu_scale(&p, (640, 360)), "scale_cuda=1920:1080:format=nv12,scale_cuda=960:540:format=nv12,scale_cuda=640:360:format=nv12");
-        assert_eq!(gpu_scale(&probe(CLIP), (1280, 720)), "scale_cuda=1280:720:format=nv12");
-        assert_eq!(gpu_scale(&probe(CLIP), (640, 360)), "scale_cuda=640:360:format=nv12");
+        assert_eq!(gpu_scale(&p, (1280, 720), "nv12"), "scale_cuda=1920:1080:format=nv12,scale_cuda=1280:720:format=nv12");
+        assert_eq!(gpu_scale(&p, (640, 360), "nv12"), "scale_cuda=1920:1080:format=nv12,scale_cuda=960:540:format=nv12,scale_cuda=640:360:format=nv12");
+        assert_eq!(gpu_scale(&probe(CLIP), (1280, 720), "nv12"), "scale_cuda=1280:720:format=nv12");
+        assert_eq!(gpu_scale(&probe(CLIP), (640, 360), "nv12"), "scale_cuda=640:360:format=nv12");
         let args: Vec<String> = ffmpeg_args(Path::new("/v/a.mp4"), &p, 1.5, (1280, 720), 60.0, Decode::Gpu)
             .into_iter()
             .map(|a| a.into_string().unwrap())
@@ -3422,11 +3484,11 @@ pub mod checks {
         let both = script(dir.path(), "both", "case \"$*\" in *\"-hwaccel cuda\"*) echo gpu-error >&2 ;; *) echo cpu-error >&2 ;; esac\nexit 1");
         let (frames, error, _) = run(both, STARTUP);
         assert_eq!((frames.len(), error.as_deref()), (0, Some("cpu-error")));
-        // A turned picture never tries the GPU.
+        // A picture the GPU chain cannot show never tries the GPU.
         let args = dir.path().join("args");
         let recorder = script(dir.path(), "recorder", &format!("echo \"$*\" >> {}\nhead -c {} /dev/zero", args.display(), frame_bytes));
         let mut turned = probe(CLIP);
-        turned.gpu_ok = false;
+        turned.gpu = None;
         let tools = Tools { ffprobe: "unused".into(), ffmpeg: recorder, startup: STARTUP };
         let (wake, _woken) = async_channel::bounded(1);
         let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(turned.clone()), start: 0.0, area: (64, 36), gpu: true, software: false, tail: false };
@@ -3438,8 +3500,10 @@ pub mod checks {
         CUDA_OFF.store(false, Ordering::Relaxed);
     }
 
-    /// Real ffmpeg, when installed: the GPU chain plays (or falls back where
-    /// there is no CUDA) a large and a turned clip.
+    /// Real ffmpeg, when installed: turned, flipped and 4:4:4 pictures come
+    /// out of the GPU chain as out of the ordinary one (or fall back where
+    /// the GPU cannot decode them: H.264 4:4:4 on NVDEC); 4:2:2 goes the
+    /// ordinary way.
     #[cfg(unix)]
     pub fn real_files_play_through_the_gpu_chain() {
         let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3448,30 +3512,36 @@ pub mod checks {
             return;
         }
         let dir = TempDir::new();
-        let clip = dir.path().join("big.mp4");
-        assert!(Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
-            .arg(&clip).status().unwrap().success());
-        let turned = dir.path().join("turned.mp4");
-        assert!(Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-display_rotation:v:0", "90", "-i"]).arg(&clip)
-            .args(["-c", "copy"]).arg(&turned).status().unwrap().success());
-        let flipped = dir.path().join("flipped.mp4");
-        assert!(Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-display_vflip:v:0", "-i"]).arg(&clip)
-            .args(["-c", "copy"]).arg(&flipped).status().unwrap().success());
-        let full_chroma = dir.path().join("full-chroma.mkv");
-        assert!(Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv444p"])
-            .arg(&full_chroma).status().unwrap().success());
-        // What real ffprobe says decides the chain.
-        for (path, gpu_ok) in [(&clip, true), (&turned, false), (&flipped, false), (&full_chroma, false)] {
+        let make = |name: &str, args: &[&str]| {
+            let path = dir.path().join(name);
+            assert!(Command::new("ffmpeg").args(["-nostdin", "-v", "error"]).args(args).arg(&path).status().unwrap().success(), "{name}");
+            path
+        };
+        let source = ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-t", "1"];
+        let clip = make("plain.mp4", &[&source[..], &["-c:v", "libx264", "-pix_fmt", "yuv420p"]].concat());
+        let clip_arg = clip.to_str().unwrap();
+        let turn = |name: &str, how: &[&str]| make(name, &[how, &["-i", clip_arg, "-c", "copy"]].concat());
+        let turned = turn("turned90.mp4", &["-display_rotation:v:0", "90"]);
+        let turned270 = turn("turned270.mp4", &["-display_rotation:v:0", "270"]);
+        let flipped = turn("vflip.mp4", &["-display_vflip:v:0"]);
+        let mirrored = turn("hflip.mp4", &["-display_hflip:v:0"]);
+        let hevc444 = make("hevc444.mkv", &[&source[..], &["-c:v", "libx265", "-pix_fmt", "yuv444p", "-x265-params", "log-level=error"]].concat());
+        let h264_444 = make("h264-444.mkv", &[&source[..], &["-c:v", "libx264", "-pix_fmt", "yuv444p"]].concat());
+        let c422 = make("c422.mkv", &[&source[..], &["-c:v", "libx264", "-pix_fmt", "yuv422p"]].concat());
+        let chain = |path: &PathBuf| {
             let out = Command::new("ffprobe").args(ffprobe_args(path)).output().unwrap();
-            assert_eq!(parse_probe(&out.stdout).unwrap().gpu_ok, gpu_ok, "{}", path.display());
-        }
-        for path in [&clip, &turned] {
+            parse_probe(&out.stdout).unwrap().gpu
+        };
+        assert_eq!(chain(&turned).unwrap().transform, "transpose=cclock");
+        assert_eq!(chain(&turned270).unwrap().transform, "transpose=clock");
+        assert_eq!(chain(&flipped).unwrap().transform, "vflip");
+        assert_eq!(chain(&mirrored).unwrap().transform, "hflip");
+        assert_eq!(chain(&hevc444).unwrap().format, "yuv444p");
+        assert_eq!(chain(&clip).unwrap().format, "nv12");
+        assert_eq!(chain(&c422), None, "4:2:2: the ordinary chain");
+        let decode = |path: &PathBuf, gpu: bool| {
             let (wake, _woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (320, 320), gpu: true, software: false, tail: false };
+            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (320, 320), gpu, software: false, tail: false };
             let decoder = spawn_waiting(&Tools::default(), request, wake);
             let mut frames = Vec::new();
             loop {
@@ -3481,33 +3551,75 @@ pub mod checks {
                     Message::Failed(e) => panic!("{}: {e}", path.display()),
                 }
             }
-            assert_eq!(frames.len(), 30, "{}", path.display());
-            let size = frames[0].image.size(0);
-            let expected = if path == &turned { (180, 320) } else { (320, 180) };
+            (frames, decoder.shared.clone())
+        };
+        for path in [&clip, &turned, &turned270, &flipped, &mirrored, &hevc444, &h264_444, &c422] {
+            let (gpu, shared) = decode(path, true);
+            let (ordinary, _) = decode(path, false);
+            assert_eq!(gpu.len(), 30, "{}", path.display());
+            let size = gpu[0].image.size(0);
+            let expected = if path == &turned || path == &turned270 { (180, 320) } else { (320, 180) };
             assert_eq!((size.width.0, size.height.0), (expected.0 as i32, expected.1 as i32), "{}", path.display());
+            // The same picture: a wrong turn or flip would differ by far more
+            // than the GPU's resize does.
+            let (a, b) = (gpu[0].image.as_bytes(0).unwrap(), ordinary[0].image.as_bytes(0).unwrap());
+            let mse = a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.len() as f64;
+            let psnr = 10.0 * (255.0f64.powi(2) / mse.max(1e-9)).log10();
+            assert!(psnr > 25.0, "{}: {psnr:.1} dB from the ordinary chain", path.display());
+            if path == &h264_444 {
+                // NVDEC lacks H.264 4:4:4: this file goes without, nothing else.
+                assert!(shared.gpu_broke.load(Ordering::Relaxed));
+                assert!(shared.gpu_failed.load(Ordering::Relaxed) || gpu_cooling());
+                assert!(!CUDA_OFF.load(Ordering::Relaxed));
+            }
+            eprintln!("{}: {psnr:.1} dB, gpu attempt failed: {}", path.display(), shared.gpu_broke.load(Ordering::Relaxed));
         }
+        *GPU_COOLDOWN.lock().unwrap() = None;
     }
 
-    /// Only what the GPU chain shows as the ordinary one does goes there:
-    /// 4:2:0 chroma, no turn, no flip.
-    pub fn only_plain_4_2_0_pictures_go_to_the_gpu() {
+    /// 4:2:0 and 4:4:4 go to the GPU (in NV12 and in 4:4:4), turns and flips
+    /// included; 4:2:2, unknown chroma and odd turns go the ordinary way.
+    pub fn the_gpu_chain_follows_the_chroma_and_the_display_matrix() {
         let with = |extra: &str| {
-            probe(&format!(r#"{{"streams":[{{"index":0,"codec_type":"video","width":320,"height":240{extra}}}],"format":{{}}}}"#)).gpu_ok
+            probe(&format!(r#"{{"streams":[{{"index":0,"codec_type":"video","width":320,"height":240{extra}}}],"format":{{}}}}"#)).gpu
         };
         let matrix = |rows: [[i64; 3]; 3]| {
             let text: String = rows.iter().enumerate().map(|(i, r)| format!("\\n0000000{i}: {:>12} {:>12} {:>12}", r[0], r[1], r[2])).collect();
             format!(r#","pix_fmt":"yuv420p","side_data_list":[{{"side_data_type":"Display Matrix","displaymatrix":"{text}\n","rotation":0}}]"#)
         };
-        assert!(with(r#","pix_fmt":"yuv420p""#));
-        assert!(with(r#","pix_fmt":"yuv420p10le""#));
-        assert!(with(r#","pix_fmt":"yuvj420p""#));
-        assert!(!with(r#","pix_fmt":"yuv444p""#), "4:4:4 would lose its chroma");
-        assert!(!with(r#","pix_fmt":"yuv422p10le""#));
-        assert!(!with(""), "unknown chroma");
-        assert!(with(&matrix([[65536, 0, 0], [0, 65536, 0], [0, 0, 1 << 30]])), "the identity");
-        assert!(!with(&matrix([[65536, 0, 0], [0, -65536, 0], [0, 0, 1 << 30]])), "a vertical flip");
-        assert!(!with(&matrix([[0, -65536, 0], [65536, 0, 0], [0, 0, 1 << 30]])), "a quarter turn");
-        assert!(!with(r#","pix_fmt":"yuv420p","tags":{"rotate":"180"}"#));
+        let transform = |rows| with(&matrix(rows)).map(|chain| chain.transform);
+        const ONE: i64 = 65536;
+        const W: i64 = 1 << 30;
+        assert_eq!(with(r#","pix_fmt":"yuv420p""#).map(|c| (c.format, c.convert)), Some(("nv12", "fast_bilinear")));
+        assert_eq!(with(r#","pix_fmt":"yuv420p10le""#).map(|c| c.format), Some("nv12"));
+        assert_eq!(with(r#","pix_fmt":"yuvj420p""#).map(|c| c.format), Some("nv12"));
+        assert_eq!(with(r#","pix_fmt":"yuv444p""#).map(|c| (c.format, c.convert)), Some(("yuv444p", "fast_bilinear+full_chroma_int")));
+        assert_eq!(with(r#","pix_fmt":"yuv444p10le""#).map(|c| c.format), Some("yuv444p"));
+        assert_eq!(with(r#","pix_fmt":"yuvj444p""#).map(|c| c.format), Some("yuv444p"));
+        assert_eq!(with(r#","pix_fmt":"yuv422p10le""#), None, "4:2:2");
+        assert_eq!(with(""), None, "unknown chroma");
+        assert_eq!(transform([[ONE, 0, 0], [0, ONE, 0], [0, 0, W]]), Some(""));
+        assert_eq!(transform([[ONE, 0, 0], [0, -ONE, 0], [0, 0, W]]), Some("vflip"));
+        assert_eq!(transform([[-ONE, 0, 0], [0, ONE, 0], [0, 0, W]]), Some("hflip"));
+        assert_eq!(transform([[-ONE, 0, 0], [0, -ONE, 0], [0, 0, W]]), Some("hflip,vflip"));
+        assert_eq!(transform([[0, -ONE, 0], [ONE, 0, 0], [0, 0, W]]), Some("transpose=cclock"), "90");
+        assert_eq!(transform([[0, ONE, 0], [-ONE, 0, 0], [0, 0, W]]), Some("transpose=clock"), "270");
+        assert_eq!(transform([[0, -ONE, 0], [-ONE, 0, 0], [0, 0, W]]), Some("transpose=clock_flip"));
+        assert_eq!(transform([[0, ONE, 0], [ONE, 0, 0], [0, 0, W]]), Some("transpose=cclock_flip"));
+        assert_eq!(transform([[46341, -46341, 0], [46341, 46341, 0], [0, 0, W]]), None, "45 degrees");
+        assert_eq!(with(r#","pix_fmt":"yuv420p","tags":{"rotate":"90"}"#), None, "a turn without a matrix");
+        // A quarter turn resizes to the turned size, then turns.
+        let mut p = probe(CLIP);
+        p.quarter_turn = true;
+        assert_eq!(gpu_scale(&p, (360, 640), "nv12"), "scale_cuda=640:360:format=nv12");
+        p.quarter_turn = false;
+        p.gpu = Some(GpuChain { format: "yuv444p", convert: "fast_bilinear+full_chroma_int", transform: "transpose=clock" });
+        let args: Vec<String> = ffmpeg_args(Path::new("/v/a.mp4"), &p, 0.0, (640, 360), 60.0, Decode::Gpu)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        assert!(args.iter().position(|a| a == "-noautorotate").unwrap() < args.iter().position(|a| a == "-i").unwrap());
+        assert!(args.contains(&"scale_cuda=640:360:format=yuv444p,hwdownload,format=yuv444p,scale=flags=fast_bilinear+full_chroma_int,setsar=1,format=bgra,transpose=clock".to_owned()));
     }
 
     pub fn gpu_failures_are_told_apart() {
