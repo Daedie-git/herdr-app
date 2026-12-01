@@ -256,7 +256,7 @@ pub(crate) fn parse_probe(json: &[u8]) -> Result<Probe, String> {
         .unwrap_or(0.0);
     // A flip has a rotation of 0: only the whole matrix tells.
     let matrix = stream["side_data_list"].as_array().into_iter().flatten().find_map(display_matrix);
-    let (quarter_turn, transform) = match &matrix {
+    let (mut quarter_turn, transform) = match &matrix {
         Some(matrix) => display_transform(matrix),
         // Turned with no matrix to say how: the ordinary chain.
         None => ((rotation.round() as i64).rem_euclid(180) == 90, ((rotation.round() as i64).rem_euclid(360) == 0).then_some("")),
@@ -266,13 +266,17 @@ pub(crate) fn parse_probe(json: &[u8]) -> Result<Probe, String> {
     // ordinary way. Frames repeat the stream's own matrix, which is fine.
     const IDENTITY: [i64; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
     let index = stream["index"].as_u64();
-    let frames_turn = value["frames"].as_array().into_iter().flatten().filter(|frame| frame["stream_index"].as_u64() == index).any(|frame| {
-        frame["side_data_list"].as_array().into_iter().flatten().filter_map(display_matrix).any(|own| match &matrix {
-            Some(matrix) => &own != matrix,
-            None => own != IDENTITY,
+    let frames_turn = value["frames"].as_array().into_iter().flatten().filter(|frame| frame["stream_index"].as_u64() == index).find_map(|frame| {
+        frame["side_data_list"].as_array().into_iter().flatten().filter_map(display_matrix).find(|own| match &matrix {
+            Some(matrix) => own != matrix,
+            None => *own != IDENTITY,
         })
     });
-    let transform = transform.filter(|_| !frames_turn);
+    // ffmpeg turns those frames by their own matrix: the size follows it.
+    if let Some(own) = &frames_turn {
+        quarter_turn = display_transform(own).0;
+    }
+    let transform = transform.filter(|_| frames_turn.is_none());
     let pix_fmt = stream["pix_fmt"].as_str().unwrap_or("");
     let chroma = if pix_fmt.contains("420") || ["nv12", "nv21", "p010le", "p016le"].contains(&pix_fmt) {
         Some(("nv12", "fast_bilinear"))
@@ -380,7 +384,8 @@ enum Decode {
 /// to BGRA is left to the CPU. Otherwise it decodes with any hardware decoder
 /// and resizes on the CPU.
 fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f64, decode: Decode) -> Vec<OsString> {
-    let gpu = decode == Decode::Gpu;
+    // Only a picture with a GPU chain decodes on the GPU.
+    let gpu = decode == Decode::Gpu && probe.gpu.is_some();
     let mut args: Vec<OsString> = Vec::new();
     let mut push = |s: &str| args.push(s.into());
     push("-nostdin");
@@ -3862,6 +3867,11 @@ pub mod checks {
         assert!(with("", &plain).is_some(), "an identity on frames");
         assert!(with(&turned, &turned).is_some(), "frames repeat the stream's matrix");
         assert!(with("", &turned).is_none(), "an SEI turn of its own");
+        let sei = |frame: &str| {
+            let side = format!(r#","side_data_list":[{{"displaymatrix":"{frame}\n"}}]"#);
+            probe(&format!(r#"{{"streams":[{{"index":0,"codec_type":"video","width":320,"height":240,"pix_fmt":"yuv420p"}}],"frames":[{{"stream_index":0{side}}}],"format":{{}}}}"#))
+        };
+        assert!(sei(&turned).quarter_turn, "sized as ffmpeg turns those frames");
         assert!(with(&plain, &turned).is_none());
         for decode in [Decode::Gpu, Decode::Auto] {
             let args: Vec<String> = ffmpeg_args(Path::new("/v/a.mp4"), &probe(CLIP), 0.0, (640, 360), 60.0, decode)
