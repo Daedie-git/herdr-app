@@ -1759,6 +1759,9 @@ video_checks!(
     a_stuck_decoder_is_restarted_once_then_reported,
     a_recovery_after_losing_cuda_decodes_in_software,
     a_recovery_skip_stays_with_its_run,
+    a_recovery_hidden_while_it_opens_keeps_its_plan,
+    #[cfg(target_os = "linux")]
+    a_lingering_decoder_is_no_end,
     #[cfg(target_os = "linux")]
     a_run_lives_only_while_it_reads,
     a_slow_loop_opening_is_not_a_hang,

@@ -1165,32 +1165,30 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
             }
         };
         // Waiting for ffmpeg to exit is bounded too: its output may close long
-        // before it does.
-        let exit_by = Instant::now() + tools.startup;
+        // before it does. Until a frame is out that is still the liveness
+        // deadline; a run that published gets one of its own.
+        let exit_by = if published { Instant::now() + tools.startup } else { alive_by };
         let status = match end {
             Some(_) => exit_or_cancel(&mut *child, &control_rx, Some(exit_by)),
             None => None,
         };
-        let Some(status) = status else {
-            if end.is_some() && Instant::now() < exit_by {
-                return; // Cancelled.
-            }
-            if !published {
-                if retry {
-                    give_up_gpu(&stderr);
-                    continue;
-                }
-                return fail(timed_out());
-            }
-            // All its frames are out and it lingers: what was read is the video.
-            if end == Some(ReadEnd::Clean) && frames.send(Message::End).is_ok() {
+        if end.is_some() && status.is_none() && Instant::now() < exit_by {
+            return; // Cancelled.
+        }
+        // Only a confirmed clean exit after a whole last frame is the end of
+        // the video; anything else (a failure, a short frame, an exit that
+        // never came) is a failure, retried without the GPU where it can be.
+        let clean = matches!((&end, &status), (Some(ReadEnd::Clean), Some(Ok(status))) if status.success());
+        if clean {
+            if frames.send(Message::End).is_ok() {
                 let _ = wake.try_send(());
             }
             return;
-        };
-        let end = end.expect("read before the exit");
-        let ok = matches!((&end, &status), (ReadEnd::Clean, Ok(status)) if status.success());
-        if retry && !ok && end != ReadEnd::Dropped {
+        }
+        if end == Some(ReadEnd::Dropped) {
+            return;
+        }
+        if retry {
             give_up_gpu(&stderr);
             if !published {
                 continue;
@@ -1198,24 +1196,16 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
             // Failed on the GPU after its first frames (out of GPU memory, say):
             // the playback goes on without it, see `Playback::drain`.
         }
-        match (end, status) {
-            (ReadEnd::Dropped, _) => {}
-            (ReadEnd::Clean, Ok(status)) if status.success() => {
-                if frames.send(Message::End).is_ok() {
-                    let _ = wake.try_send(());
-                }
-            }
-            (end, status) => {
-                let fallback = match (end, status) {
-                    (ReadEnd::Short, _) => "the video ended inside a frame".to_owned(),
-                    (_, Ok(status)) => format!("ffmpeg failed ({status})"),
-                    (_, Err(error)) => format!("ffmpeg failed: {error}"),
-                };
-                let message = stderr.last_error(fallback);
-                if frames.send(Message::Failed(message)).is_ok() {
-                    let _ = wake.try_send(());
-                }
-            }
+        let message = match (end, status) {
+            // Nothing out, and no exit or frame in time: it never opened.
+            (_, None) if !published => timed_out(),
+            (Some(ReadEnd::Short), _) => stderr.last_error("the video ended inside a frame".into()),
+            (_, Some(Ok(status))) => stderr.last_error(format!("ffmpeg failed ({status})")),
+            (_, Some(Err(error))) => stderr.last_error(format!("ffmpeg failed: {error}")),
+            (_, None) => stderr.last_error("ffmpeg did not exit".into()),
+        };
+        if frames.send(Message::Failed(message)).is_ok() {
+            let _ = wake.try_send(());
         }
         return;
     }
@@ -1319,8 +1309,9 @@ pub(crate) struct Playback {
     /// A run of this playback failed on the GPU or hung: every later run
     /// decodes in software, whatever the GPU's state.
     no_gpu: bool,
-    /// What the next run is for beyond where it starts: given to the one run
-    /// spawned next, then that run's [`Playback::run_plan`].
+    /// What the next run is for beyond where it starts: copied to the run
+    /// spawned next as its [`Playback::run_plan`], and kept for a respawn
+    /// until that run gives a frame. A seek or restart clears both.
     next_plan: RunPlan,
     run_plan: RunPlan,
     /// When the running decoder last gave anything.
@@ -1678,8 +1669,10 @@ impl Playback {
                 tail: self.tail.is_some(),
             };
             let decoder = spawn(request, self.wake.clone());
+            // The run carries the plan; it stays for a respawn until the run
+            // gives a frame (hidden while it opens, the slot taken back).
             if decoder.is_some() {
-                self.run_plan = std::mem::take(&mut self.next_plan);
+                self.run_plan = self.next_plan;
             }
             self.decoder.replace(decoder);
             self.decoder_area = wanted.area;
@@ -1748,6 +1741,7 @@ impl Playback {
                             self.last_progress = Some(now);
                             if let Message::Frame(_) = &message {
                                 self.run_frames += 1;
+                                self.next_plan = RunPlan::default();
                             }
                             message
                         }
@@ -3203,6 +3197,42 @@ pub mod checks {
         assert!(s.error.is_none());
     }
 
+    /// Hidden while a recovery run opens: shown again, the run that opens
+    /// carries the same plan (where to go on from, what to skip).
+    pub fn a_recovery_hidden_while_it_opens_keeps_its_plan() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..4 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(300));
+        break_gpu(&h.fakes[0]);
+        h.send(Message::Failed("device lost".into()));
+        h.step(t0 + Duration::from_millis(310));
+        let hide_and_show = |h: &mut Harness, at: u64| {
+            h.wanted.visible = false;
+            h.step(t0 + Duration::from_millis(at));
+            h.wanted.visible = true;
+            h.step(t0 + Duration::from_millis(at + 10));
+        };
+        hide_and_show(&mut h, 320);
+        assert_eq!(h.fakes.len(), 3);
+        assert_eq!(h.fakes[2].started, 0.4);
+        // It cannot seek there: from the start, skipping; hidden again.
+        h.send(Message::End);
+        h.step(t0 + Duration::from_millis(340));
+        assert_eq!(h.fakes[3].skip_before, Some(0.4));
+        hide_and_show(&mut h, 350);
+        assert_eq!((h.fakes[4].started, h.fakes[4].skip_before), (0.0, Some(0.4)), "the skip is kept");
+        h.send(Message::Frame(frame(0.4)));
+        h.step(t0 + Duration::from_millis(400));
+        assert_eq!(h.shown(), Some(0.4));
+        // Once the run gave a frame its plan is done: a loop later skips nothing.
+        assert_eq!(h.playback.next_plan.skip_before, None);
+    }
+
     /// A playing decoder that stops giving frames is restarted once without
     /// the GPU, then reported.
     pub fn a_stuck_decoder_is_restarted_once_then_reported() {
@@ -4049,10 +4079,64 @@ pub mod checks {
         // Skipping slowly, but on: it lives, and its first frame to send comes.
         let (messages, _) = run(&format!("for i in 1 2 3 4; do head -c {frame_bytes} /dev/zero; sleep 0.2; done"), Some(3.0 / 60.0), false);
         assert_eq!(messages, [format!("{:.3}", 3.0 / 60.0), "end".to_owned()]);
-        // A last-frame search whose output closes while ffmpeg stays: its frame
-        // and its end come anyway.
+        // A last-frame search whose output closes while ffmpeg stays: bounded,
+        // and without a clean exit it is no end of the video but a failure.
         let (messages, took) = run(&format!("head -c {frame_bytes} /dev/zero; exec 1>&-; exec sleep 30"), None, true);
-        assert_eq!(messages, [format!("{:.3}", 0.0), "end".to_owned()]);
+        assert_eq!(messages, [format!("{:.3}", 0.0), "ffmpeg did not exit".to_owned()]);
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A GPU decoder that wrote a frame, reported a failure, closed its output
+    /// and lingers is no end of the video: the failure (and the GPU's part in
+    /// it) goes up, so the playback goes on without the GPU. Before any frame
+    /// was out, the run is handed to software within its startup budget.
+    #[cfg(target_os = "linux")]
+    pub fn a_lingering_decoder_is_no_end() {
+        let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new();
+        let frame_bytes = 64 * 36 * 4;
+        let run = |on_gpu: &str, startup: Duration| {
+            let ffmpeg = script(dir.path(), &format!("g{}", on_gpu.len()), &format!(
+                "case \"$*\" in *\"-hwaccel cuda\"*) {on_gpu} ;; esac\nhead -c {} /dev/zero",
+                frame_bytes * 2
+            ));
+            let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup };
+            let (wake, _woken) = async_channel::bounded(1);
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), software: false, skip_before: None, tail: false };
+            let started = Instant::now();
+            let decoder = spawn_waiting(&tools, request, wake);
+            let mut messages = Vec::new();
+            let mut first_frame = None;
+            loop {
+                match decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message") {
+                    Message::Frame(_) => {
+                        first_frame.get_or_insert(started.elapsed());
+                        messages.push("frame".to_owned());
+                    }
+                    Message::End => {
+                        messages.push("end".into());
+                        break;
+                    }
+                    Message::Failed(e) => {
+                        messages.push(e);
+                        break;
+                    }
+                }
+            }
+            *GPU_COOLDOWN.lock().unwrap() = None;
+            CUDA_OFF.store(false, Ordering::Relaxed);
+            (messages, decoder.shared.gpu_broke.load(Ordering::Relaxed), first_frame)
+        };
+        let oom = "echo CUDA_ERROR_OUT_OF_MEMORY >&2";
+        let (messages, broke, _) = run(&format!("head -c {frame_bytes} /dev/zero; {oom}; exec 1>&-; exec sleep 30"), Duration::from_millis(300));
+        assert_eq!((messages.as_slice(), broke), (&["frame".to_owned(), "CUDA_ERROR_OUT_OF_MEMORY".to_owned()][..], true));
+        // Half a frame more: the same, with the diagnostic.
+        let (messages, broke, _) = run(&format!("head -c {} /dev/zero; {oom}; exec 1>&-; exec sleep 30", frame_bytes * 3 / 2), Duration::from_millis(300));
+        assert_eq!((messages.as_slice(), broke), (&["frame".to_owned(), "CUDA_ERROR_OUT_OF_MEMORY".to_owned()][..], true));
+        // Silent on the GPU: software takes over within the startup budget,
+        // not after a second one for the exit.
+        let (messages, broke, first) = run("exec 1>&-; exec sleep 30", Duration::from_millis(400));
+        assert_eq!((messages.len(), broke), (3, true));
+        assert!(first.unwrap() < Duration::from_millis(700), "{first:?}");
     }
 }
