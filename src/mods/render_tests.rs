@@ -1762,6 +1762,9 @@ video_checks!(
     a_recovery_hidden_while_it_opens_keeps_its_plan,
     #[cfg(target_os = "linux")]
     a_lingering_decoder_is_no_end,
+    a_run_whose_output_ended_waits_for_its_exit,
+    #[cfg(target_os = "linux")]
+    a_cancel_at_the_deadline_launches_nothing,
     #[cfg(target_os = "linux")]
     a_run_lives_only_while_it_reads,
     a_slow_loop_opening_is_not_a_hang,

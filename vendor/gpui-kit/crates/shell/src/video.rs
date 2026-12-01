@@ -474,6 +474,9 @@ pub(crate) struct DecoderShared {
     /// The GPU attempt failed, for whatever reason: the playback decodes in
     /// software from then on.
     gpu_broke: AtomicBool,
+    /// The published run's output has ended: its exit status, waited for by
+    /// the supervisor within its own deadline, decides how it ends.
+    read_out: AtomicBool,
     /// Set once the supervisor is done and its decoder slot is free; its
     /// children are killed by then, and reaped whenever they exit.
     released: AtomicBool,
@@ -905,26 +908,34 @@ fn prepare_child(command: &mut Command) -> &mut Command {
     command
 }
 
-/// Waits for a child to exit while still answering a cancel: `None` when
-/// cancelled or past `deadline` (the caller's [`Reaped`] then kills it). A
-/// child may close its output long before it exits.
-fn exit_or_cancel(
-    child: &mut Child,
-    control: &mpsc::Receiver<Control>,
-    deadline: Option<Instant>,
-) -> Option<std::io::Result<std::process::ExitStatus>> {
+/// How waiting for a child ended. Unless it exited, the caller's [`Reaped`]
+/// kills it; only a timeout may lead to another attempt.
+enum Exit {
+    Status(std::io::Result<std::process::ExitStatus>),
+    Cancelled,
+    TimedOut,
+}
+
+/// Waits for `child` to exit, for a cancel, or for `deadline`, still
+/// answering a cancel: a child may close its output long before it exits. A
+/// cancel already sent wins over a deadline that has passed.
+fn exit_or_cancel(child: &mut Child, control: &mpsc::Receiver<Control>, deadline: Option<Instant>) -> Exit {
+    let poll = Duration::from_millis(20);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(Ok(status)),
+            Ok(Some(status)) => return Exit::Status(Ok(status)),
             Ok(None) => {}
-            Err(error) => return Some(Err(error)),
+            Err(error) => return Exit::Status(Err(error)),
+        }
+        let wait = deadline.map_or(poll, |deadline| deadline.saturating_duration_since(Instant::now()).min(poll));
+        match control.recv_timeout(wait) {
+            Ok(Control::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => return Exit::Cancelled,
+            // Everything sent is read before the deadline decides.
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return None;
-        }
-        match control.recv_timeout(Duration::from_millis(20)) {
-            Ok(Control::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-            _ => {}
+            return Exit::TimedOut;
         }
     }
 }
@@ -968,7 +979,6 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     };
     let timed_out = || format!("timed out opening {}", request.path.display());
     let deadline = Instant::now() + tools.startup;
-    let cancelled = || matches!(control_rx.try_recv(), Ok(Control::Cancel) | Err(mpsc::TryRecvError::Disconnected));
 
 
     let probe = match request.probe {
@@ -988,11 +998,10 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 Ok(child) => Reaped(Some(child), leftover),
                 Err(error) => return fail(format!("cannot run ffprobe: {error}")),
             };
-            let Some(status) = exit_or_cancel(&mut *child, &control_rx, Some(deadline)) else {
-                if Instant::now() >= deadline && !cancelled() {
-                    fail(timed_out());
-                }
-                return;
+            let status = match exit_or_cancel(&mut *child, &control_rx, Some(deadline)) {
+                Exit::Status(status) => status,
+                Exit::Cancelled => return,
+                Exit::TimedOut => return fail(timed_out()),
             };
             let probe = match status {
                 Ok(status) if status.success() => stdout.all(MAX_OUTPUT_BYTES).and_then(|out| parse_probe(&out)),
@@ -1168,13 +1177,17 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
         // before it does. Until a frame is out that is still the liveness
         // deadline; a run that published gets one of its own.
         let exit_by = if published { Instant::now() + tools.startup } else { alive_by };
+        if published && end.is_some() {
+            shared.read_out.store(true, Ordering::Release);
+        }
         let status = match end {
-            Some(_) => exit_or_cancel(&mut *child, &control_rx, Some(exit_by)),
+            Some(_) => match exit_or_cancel(&mut *child, &control_rx, Some(exit_by)) {
+                Exit::Status(status) => Some(status),
+                Exit::Cancelled => return,
+                Exit::TimedOut => None,
+            },
             None => None,
         };
-        if end.is_some() && status.is_none() && Instant::now() < exit_by {
-            return; // Cancelled.
-        }
         // Only a confirmed clean exit after a whole last frame is the end of
         // the video; anything else (a failure, a short frame, an exit that
         // never came) is a failure, retried without the GPU where it can be.
@@ -1565,13 +1578,14 @@ impl Playback {
         // A playing decoder that gives nothing (no frame waiting, none coming)
         // has hung: once more without the GPU, then it is an error.
         // Armed once the current decoder gave its own first frame: until then
-        // (a loop's next run opening) its startup deadline governs.
+        // (a loop's next run opening) its startup deadline governs, and once
+        // its output ended its exit deadline does.
         if self.state == State::Playing
             && showing
             && self.pending.is_none()
             && self.run_frames > 0
             && self.loop_at.is_none()
-            && self.decoder.borrow().is_some()
+            && self.decoder.borrow().as_ref().is_some_and(|d| !d.shared.read_out.load(Ordering::Acquire))
         {
             let since = *self.last_progress.get_or_insert(now);
             if now.duration_since(since) > WATCHDOG {
@@ -1727,6 +1741,8 @@ impl Playback {
             let message = match self.pending.take() {
                 Some(frame) => Message::Frame(frame),
                 None => {
+                    // Read before the queue: once set, every frame is queued.
+                    let read_out = self.decoder.borrow().as_ref().is_some_and(|d| d.shared.read_out.load(Ordering::Acquire));
                     let received = self.decoder.borrow().as_ref().and_then(Decoder::try_recv);
                     match received {
                         Some(message) => {
@@ -1744,6 +1760,18 @@ impl Playback {
                                 self.next_plan = RunPlan::default();
                             }
                             message
+                        }
+                        // A looping run whose output ended goes on to the next
+                        // loop once its last frame's time is up, whether or not
+                        // ffmpeg exited: a slow exit holds no loop. An exit
+                        // that came by then decides as usual.
+                        None if read_out
+                            && wanted.looping
+                            && self.tail.is_none()
+                            && self.run_frames > 0
+                            && self.media_time(now).is_some_and(|time| time >= self.next_position() - 0.001) =>
+                        {
+                            Message::End
                         }
                         None => return,
                     }
@@ -4138,5 +4166,80 @@ pub mod checks {
         let (messages, broke, first) = run("exec 1>&-; exec sleep 30", Duration::from_millis(400));
         assert_eq!((messages.len(), broke), (3, true));
         assert!(first.unwrap() < Duration::from_millis(700), "{first:?}");
+    }
+
+    /// A run whose output ended waits for ffmpeg's exit, however slow, within
+    /// the supervisor's deadline: the playing watchdog leaves it alone. A
+    /// looping one goes on to the next loop on time all the same.
+    pub fn a_run_whose_output_ended_waits_for_its_exit() {
+        for looping in [false, true] {
+            let mut h = Harness::new();
+            h.wanted.looping = looping;
+            let t0 = Instant::now();
+            h.step(t0);
+            for i in 0..4 {
+                h.send(Message::Frame(frame(i as f64 / 10.0)));
+            }
+            h.step(t0);
+            h.step(t0 + Duration::from_millis(350));
+            assert_eq!(h.shown(), Some(0.3));
+            h.fakes[0].shared.read_out.store(true, Ordering::Release);
+            if looping {
+                // The last frame keeps its time, then the next loop opens.
+                h.step(t0 + Duration::from_millis(380));
+                assert!(h.playback.loop_at.is_none());
+                h.step(t0 + Duration::from_millis(410));
+                assert!(h.playback.loop_at.is_some(), "the loop does not wait for the exit");
+                continue;
+            }
+            h.step(t0 + Duration::from_secs(5));
+            assert_eq!((h.playback.state, h.playback.watchdog_tripped, h.fakes.len()), (State::Playing, false, 1));
+            h.send(Message::End);
+            h.step(t0 + Duration::from_millis(5100));
+            assert_eq!(h.playback.state, State::Ended);
+        }
+    }
+
+    /// A cancel sent by the time the exit deadline passes is a cancel: the
+    /// decoder launches nothing more.
+    #[cfg(target_os = "linux")]
+    pub fn a_cancel_at_the_deadline_launches_nothing() {
+        let mut child = prepare_child(&mut Command::new("sleep")).arg("30").spawn().unwrap();
+        let (control, control_rx) = mpsc::channel();
+        let past = Some(Instant::now());
+        assert!(matches!(exit_or_cancel(&mut child, &control_rx, past), Exit::TimedOut));
+        let _ = control.send(Control::Alive(0));
+        let _ = control.send(Control::Cancel);
+        assert!(matches!(exit_or_cancel(&mut child, &control_rx, past), Exit::Cancelled));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Through a decoder: the GPU attempt closes its output and lingers,
+        // and the decoder is dropped around its deadline.
+        let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new();
+        let trace = dir.path().join("trace");
+        let ffmpeg = script(dir.path(), "ffmpeg", &format!(
+            "case \"$*\" in *\"-hwaccel cuda\"*) echo gpu >> {0}; exec 1>&- ;; *) echo software >> {0} ;; esac\nexec sleep 2",
+            trace.display()
+        ));
+        let startup = Duration::from_millis(150);
+        let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup };
+        for late in [0, 2, 4, 6, 8, 10] {
+            let _ = std::fs::remove_file(&trace);
+            let (wake, _woken) = async_channel::bounded(1);
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), software: false, skip_before: None, tail: false };
+            let decoder = spawn_waiting(&tools, request, wake);
+            let shared = decoder.shared.clone();
+            wait_for("the GPU attempt", || trace.exists());
+            std::thread::sleep(startup - Duration::from_millis(5) + Duration::from_millis(late));
+            let before = std::fs::read_to_string(&trace).unwrap();
+            drop(decoder);
+            wait_for("the slot", || shared.released.load(Ordering::Acquire));
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(std::fs::read_to_string(&trace).unwrap(), before, "launched after the drop ({late} ms late)");
+            *GPU_COOLDOWN.lock().unwrap() = None;
+            CUDA_OFF.store(false, Ordering::Relaxed);
+        }
     }
 }
