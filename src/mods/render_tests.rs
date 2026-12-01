@@ -1748,6 +1748,9 @@ video_checks!(
     the_last_frame_shows_its_whole_duration_before_a_loop,
     removed_waiting_videos_leave_the_wait_list,
     a_result_from_a_released_run_is_discarded,
+    a_prefetched_loop_shows_its_first_frame_on_time,
+    a_prefetched_loop_is_dropped_when_it_will_not_play,
+    without_a_duration_the_loop_starts_at_the_end,
     turning_looping_off_before_the_loop_shows_stays_on_the_last_frame,
     a_picture_fits_its_box_centered,
     #[cfg(unix)]

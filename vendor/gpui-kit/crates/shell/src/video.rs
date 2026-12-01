@@ -47,6 +47,8 @@ const UNKNOWN_FPS: f64 = 30.0;
 const TIME_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a file may take to open: probing, or a run's first frame.
 const STARTUP: Duration = Duration::from_secs(10);
+/// A looping run with this little left starts the next run.
+const PREFETCH: Duration = Duration::from_millis(750);
 /// A resize restarts the decoder once the size has held this long.
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 
@@ -967,6 +969,10 @@ pub(crate) struct Playback {
     /// Shared with the window's visibility observer, which drops it when the
     /// window is no longer shown.
     decoder: Rc<RefCell<Option<Decoder>>>,
+    /// The next loop's run, started from 0 shortly before this one ends so its
+    /// first frame is there at the loop point (starting ffmpeg with hardware
+    /// decoding takes a fifth of a second). Dropped with `decoder`.
+    next: Rc<RefCell<Option<Decoder>>>,
     /// Where the next decoder run starts.
     start: f64,
     /// The box the running decoder was sized for.
@@ -1015,6 +1021,7 @@ impl Playback {
             generation,
             state,
             decoder: Rc::new(RefCell::new(None)),
+            next: Rc::new(RefCell::new(None)),
             start: 0.0,
             decoder_area: (0, 0),
             pending: None,
@@ -1072,6 +1079,7 @@ impl Playback {
 
     fn stop_decoder(&mut self) {
         self.decoder.replace(None);
+        self.next.replace(None);
         self.pending = None;
     }
 
@@ -1168,6 +1176,9 @@ impl Playback {
         if self.loop_at.is_some() && !wanted.looping {
             self.end();
         }
+        if !wanted.looping {
+            self.next.replace(None);
+        }
 
         if matches!(self.state, State::Starting | State::Playing) && showing {
             self.drain(wanted, now, &mut step);
@@ -1198,6 +1209,29 @@ impl Playback {
                     _ => self.resize = Some((wanted.area, now)),
                 }
             }
+        }
+
+        // Shortly before a looping run ends, the next one starts decoding.
+        if self.state == State::Playing
+            && wanted.looping
+            && showing
+            && self.loop_at.is_none()
+            && self.tail.is_none()
+            && self.decoder.borrow().is_some()
+            && self.next.borrow().is_none()
+            && let (Some(duration), Some(time), Ok(path)) =
+                (self.probe.as_ref().and_then(|p| p.duration), self.media_time(now), &self.source)
+            && duration - time < PREFETCH.as_secs_f64()
+        {
+            let request = DecodeRequest {
+                path: path.clone(),
+                probe: self.probe.clone(),
+                start: 0.0,
+                area: wanted.area,
+                tail: false,
+            };
+            let next = spawn(request, self.wake.clone());
+            self.next.replace(next);
         }
 
         let wants_decoder = self.state == State::Starting || (self.state == State::Playing && self.loop_at.is_some());
@@ -1334,7 +1368,10 @@ impl Playback {
                         // The last frame stays for its whole duration; the next
                         // run starts decoding now.
                         let shown_until = self.position() + 1.0 / self.rate();
+                        let next = self.next.replace(None);
                         self.stop_decoder();
+                        // Prefetched: its first frames are already waiting.
+                        self.decoder.replace(next);
                         self.run_frames = 0;
                         self.start = 0.0;
                         self.loop_at = Some(shown_until);
@@ -1549,12 +1586,16 @@ fn new_playback(path: &str, keyed: bool, view: gpui::EntityId, window: &mut Wind
     let mut playback = Playback::new(path.to_owned(), source, wake, waker);
     // A window that is no longer shown paints nothing, so it lets the decoder
     // go here; shown again, the view paints and playing goes on.
-    let decoder = Rc::downgrade(&playback.decoder);
+    let (decoder, next) = (Rc::downgrade(&playback.decoder), Rc::downgrade(&playback.next));
     playback._hidden = Some(window.observe_window_visibility(move |visibility, _, cx| {
         if visibility.is_visible() {
             cx.notify(view);
-        } else if let Some(decoder) = decoder.upgrade() {
-            decoder.replace(None);
+        } else {
+            for decoder in [&decoder, &next] {
+                if let Some(decoder) = decoder.upgrade() {
+                    decoder.replace(None);
+                }
+            }
         }
     }));
     playback
@@ -2300,6 +2341,90 @@ pub mod checks {
         assert_eq!(h.fakes.len(), 2, "a fresh run");
         h.send(Message::Frame(frame(0.0)));
         assert!(h.step(t0 + Duration::from_secs(2)).fresh);
+    }
+
+    /// A playing looping run near its end, with the next run prefetched:
+    /// frames 0.0..=1.9 at 10 fps of a 2 s clip, at 1.3 s.
+    fn near_the_loop() -> (Harness, Instant) {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..20 {
+            let _ = h.fakes[0].frames.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(1200));
+        assert_eq!(h.fakes.len(), 1, "0.8 s left: not yet");
+        h.step(t0 + Duration::from_millis(1300));
+        assert_eq!(h.fakes.len(), 2, "0.7 s left: the next run starts");
+        assert_eq!(h.fakes[1].started, 0.0);
+        (h, t0)
+    }
+
+    pub fn a_prefetched_loop_shows_its_first_frame_on_time() {
+        let (mut h, t0) = near_the_loop();
+        let _ = h.fakes[1].frames.send(Message::Frame(frame(0.0)));
+        let _ = h.fakes[1].frames.send(Message::Frame(frame(0.1)));
+        let _ = h.fakes[0].frames.send(Message::End);
+        h.step(t0 + Duration::from_millis(1900));
+        assert_eq!(h.shown(), Some(1.9));
+        h.step(t0 + Duration::from_millis(1950));
+        assert_eq!(h.shown(), Some(1.9), "the last frame holds for its whole duration");
+        let s = h.step(t0 + Duration::from_millis(2000));
+        assert!(s.fresh, "the loop's first frame was waiting at the loop point");
+        assert_eq!(h.shown(), Some(0.0));
+        assert!(h.playback.pending.is_some(), "and the one after it: no stall");
+        assert_eq!(h.fakes.len(), 2, "no run started at the loop point");
+        let s = h.step(t0 + Duration::from_millis(2100));
+        assert!(s.fresh);
+        assert_eq!(h.shown(), Some(0.1));
+    }
+
+    pub fn a_prefetched_loop_is_dropped_when_it_will_not_play() {
+        // Paused, sought, hidden, or looping turned off: the next run goes.
+        let (mut h, t0) = near_the_loop();
+        h.wanted.paused = true;
+        h.step(t0 + Duration::from_millis(1400));
+        assert!(h.playback.next.borrow().is_none());
+
+        let (mut h, t0) = near_the_loop();
+        h.wanted.seek = Some((0.5, "s".into()));
+        h.step(t0 + Duration::from_millis(1400));
+        assert!(h.playback.next.borrow().is_none());
+        assert_eq!(h.fakes.last().unwrap().started, 0.5);
+
+        let (mut h, t0) = near_the_loop();
+        h.wanted.visible = false;
+        h.step(t0 + Duration::from_millis(1400));
+        assert!(h.playback.next.borrow().is_none() && h.playback.decoder.borrow().is_none());
+
+        let (mut h, t0) = near_the_loop();
+        h.wanted.looping = false;
+        h.step(t0 + Duration::from_millis(1400));
+        assert!(h.playback.next.borrow().is_none());
+        let _ = h.fakes[0].frames.send(Message::End);
+        h.step(t0 + Duration::from_millis(1900));
+        let s = h.step(t0 + Duration::from_millis(2500));
+        assert_eq!(h.playback.state(), State::Ended);
+        assert_eq!(h.shown(), Some(1.9));
+        assert!(!s.animate);
+        assert_eq!(h.fakes.len(), 2);
+    }
+
+    pub fn without_a_duration_the_loop_starts_at_the_end() {
+        let mut h = Harness::new();
+        h.probe.duration = None;
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..20 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(1800));
+        assert_eq!(h.fakes.len(), 1, "no prefetch without a known end");
+        h.send(Message::End);
+        h.step(t0 + Duration::from_millis(1900));
+        assert_eq!(h.fakes.len(), 2);
     }
 
     pub fn turning_looping_off_before_the_loop_shows_stays_on_the_last_frame() {

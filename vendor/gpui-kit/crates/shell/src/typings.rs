@@ -2161,8 +2161,9 @@ const ELEMENTS: &str = r#"
    * `image`. Needs `.id(name)`. The picture keeps its aspect ratio, centered in
    * the element's box. Control it with `paused`, `looping` and `seek`; hear it
    * with `on_time` and `on_error`. A paused video, or one clipped out of view or
-   * in a window not shown, decodes nothing. At most 4 videos decode at once;
-   * another waits on its last frame. Older hosts lack it:
+   * in a window not shown, decodes nothing. At most 4 decoders run at once (a
+   * looping video starts its next loop just before the end, briefly using two);
+   * another video waits on its last frame. Older hosts lack it:
    * `import * as kit from "gpui-kit"; kit.video?.(path)`.
    */
   export function video(path: string): NativeElement;
