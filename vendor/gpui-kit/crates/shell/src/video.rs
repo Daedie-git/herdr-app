@@ -931,10 +931,7 @@ enum Exit {
 /// Waits for `child` to exit, for a cancel, or for `deadline`, still
 /// answering a cancel: a child may close its output long before it exits. A
 /// cancel already sent wins over a deadline that has passed.
-fn exit_or_cancel(child: &mut Child, control: &mpsc::Receiver<Control>, deadline: Option<Instant>) -> Exit {
-    // Fine-grained: a looping video waits for its run's exit at the loop,
-    // which comes some 15 ms after the last frame is read.
-    let poll = Duration::from_millis(1);
+fn exit_or_cancel(child: &mut Child, control: &mpsc::Receiver<Control>, deadline: Option<Instant>, poll: Duration) -> Exit {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Exit::Status(Ok(status)),
@@ -1012,7 +1009,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 Ok(child) => Reaped(Some(child), leftover),
                 Err(error) => return fail(format!("cannot run ffprobe: {error}")),
             };
-            let status = match exit_or_cancel(&mut *child, &control_rx, Some(deadline)) {
+            let status = match exit_or_cancel(&mut *child, &control_rx, Some(deadline), Duration::from_millis(20)) {
                 Exit::Status(status) => status,
                 Exit::Cancelled => return,
                 Exit::TimedOut => return fail(timed_out()),
@@ -1200,7 +1197,9 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
             shared.read_out.store(true, Ordering::Release);
         }
         let status = match end {
-            Some(_) => match exit_or_cancel(&mut *child, &control_rx, Some(exit_by)) {
+            // Fine-grained: a looping video waits for its run's exit at the
+            // loop, which comes some 15 ms after the last frame is read.
+            Some(_) => match exit_or_cancel(&mut *child, &control_rx, Some(exit_by), Duration::from_millis(1)) {
                 Exit::Status(status) => Some(status),
                 Exit::Cancelled => return,
                 Exit::TimedOut => None,
@@ -4217,10 +4216,10 @@ pub mod checks {
         let mut child = prepare_child(&mut Command::new("sleep")).arg("30").spawn().unwrap();
         let (control, control_rx) = mpsc::channel();
         let past = Some(Instant::now());
-        assert!(matches!(exit_or_cancel(&mut child, &control_rx, past), Exit::TimedOut));
+        assert!(matches!(exit_or_cancel(&mut child, &control_rx, past, Duration::from_millis(1)), Exit::TimedOut));
         let _ = control.send(Control::Alive(0));
         let _ = control.send(Control::Cancel);
-        assert!(matches!(exit_or_cancel(&mut child, &control_rx, past), Exit::Cancelled));
+        assert!(matches!(exit_or_cancel(&mut child, &control_rx, past, Duration::from_millis(1)), Exit::Cancelled));
         let _ = child.kill();
         let _ = child.wait();
         let _ = control.send(Control::Alive(0));
@@ -4229,35 +4228,48 @@ pub mod checks {
         let _ = control.send(Control::Cancel);
         assert!(cancelled(&control_rx));
 
-        // Through a decoder: the GPU attempt closes its output and lingers,
-        // or fails just before its deadline, and the decoder is dropped
-        // around then.
+        // Through a decoder, dropped once its GPU attempt is over or around its
+        // deadline. A fallback launch is wrong only when the drop came before
+        // the decoder could decide on it: the GPU attempt failing after the
+        // drop, or the drop before its deadline.
         let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new();
-        let trace = dir.path().join("trace");
+        let (trace, dropped) = (dir.path().join("trace"), dir.path().join("dropped"));
         let startup = Duration::from_millis(150);
-        for (name, gpu) in [("linger", "exec 1>&-"), ("fail", "exec 1>&-; sleep 0.14; exit 1")] {
+        let failing = format!("exec 1>&-; while [ ! -e {} ]; do sleep 0.002; done; exit 1", dropped.display());
+        let mut decided = 0;
+        for (name, gpu) in [("linger", "exec 1>&-"), ("fail", failing.as_str())] {
             let ffmpeg = script(dir.path(), name, &format!(
                 "case \"$*\" in *\"-hwaccel cuda\"*) echo gpu >> {0}; {gpu} ;; *) echo software >> {0} ;; esac\nexec sleep 2",
                 trace.display()
             ));
             let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup };
-            for late in [0, 2, 4, 6, 8, 10] {
+            for early in [10, 6, 4, 2, 1, 0] {
                 let _ = std::fs::remove_file(&trace);
+                let _ = std::fs::remove_file(&dropped);
                 let (wake, _woken) = async_channel::bounded(1);
                 let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), software: false, skip_before: None, tail: false };
+                // The deadline is no earlier than a startup from here.
+                let spawned = Instant::now();
                 let decoder = spawn_waiting(&tools, request, wake);
                 let shared = decoder.shared.clone();
                 wait_for("the GPU attempt", || trace.exists());
-                std::thread::sleep(startup - Duration::from_millis(5) + Duration::from_millis(late));
-                let before = std::fs::read_to_string(&trace).unwrap();
+                if let Some(wait) = (spawned + startup).checked_duration_since(Instant::now() + Duration::from_millis(early)) {
+                    std::thread::sleep(wait);
+                }
                 drop(decoder);
+                let before_deadline = Instant::now() < spawned + startup;
+                std::fs::write(&dropped, "").unwrap();
                 wait_for("the slot", || shared.released.load(Ordering::Acquire));
                 std::thread::sleep(Duration::from_millis(50));
-                assert_eq!(std::fs::read_to_string(&trace).unwrap(), before, "{name}: launched after the drop ({late} ms late)");
+                if name == "fail" || before_deadline {
+                    decided += 1;
+                    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "gpu\n", "{name}: launched after the drop ({early} ms early)");
+                }
                 *GPU_COOLDOWN.lock().unwrap() = None;
                 CUDA_OFF.store(false, Ordering::Relaxed);
             }
         }
+        assert!(decided > 6, "no drop came before the deadline");
     }
 }
