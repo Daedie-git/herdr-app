@@ -2389,6 +2389,8 @@ pub mod checks {
     /// and a raw H.264 stream plays from its start.
     #[cfg(unix)]
     pub fn real_files_fail_when_damaged_and_play_from_their_start() {
+        // Real decoders share the GPU: one such check at a time.
+        let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(status) = Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).status() else {
             eprintln!("skipped: no ffmpeg");
             return;
@@ -3007,7 +3009,7 @@ pub mod checks {
         assert!(args.windows(2).any(|w| w == ["-fps_mode", "cfr"]) && args.windows(2).any(|w| w == ["-r", "60"]));
     }
 
-    /// Serializes the checks that touch [`CUDA_OFF`].
+    /// Serializes the checks that touch [`CUDA_OFF`] or run real decoders.
     static GPU_CHECKS: Mutex<()> = Mutex::new(());
 
     /// The GPU attempt fails (or hangs) before its first frame: the ordinary
