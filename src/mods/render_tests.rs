@@ -1764,6 +1764,8 @@ video_checks!(
     output_files_are_bounded_and_read_in_place,
     #[cfg(target_os = "linux")]
     the_frame_reader_stops_with_its_supervisor,
+    #[cfg(target_os = "linux")]
+    a_finished_decoder_ends_while_its_pipe_is_held,
     #[cfg(unix)]
     the_reaper_drops_a_child_only_once_it_is_gone,
     #[cfg(target_os = "linux")]

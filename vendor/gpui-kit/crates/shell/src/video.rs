@@ -602,18 +602,30 @@ impl Capture {
     }
 }
 
-/// A child's output files stay small: on Unix a child that writes past 1 MiB to
-/// a file is stopped (`SIGXFSZ`) and fails. Frames go through a pipe, which
-/// the limit does not touch.
+/// A child's output files stay small: on Unix a write past the limit (one
+/// byte more than [`MAX_OUTPUT_BYTES`], so going over shows) fails with
+/// `EFBIG`; `SIGXFSZ` is ignored, so it is an error, never a killed child or a
+/// core dump. An inherited lower limit is kept: limits are only lowered.
+/// Frames go through a pipe, which the limit does not touch.
 fn limit_output(command: &mut Command) -> &mut Command {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: only `setrlimit`, which is async-signal-safe, between fork and exec.
+        // SAFETY: only getrlimit, setrlimit and signal, all async-signal-safe,
+        // between fork and exec.
         unsafe {
             command.pre_exec(|| {
-                let limit = libc::rlimit { rlim_cur: MAX_OUTPUT_BYTES as libc::rlim_t, rlim_max: MAX_OUTPUT_BYTES as libc::rlim_t };
+                let cap = (MAX_OUTPUT_BYTES + 1) as libc::rlim_t;
+                let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limit.rlim_max = limit.rlim_max.min(cap);
+                limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
                 if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -666,17 +678,23 @@ impl Drop for Stop {
     }
 }
 
-/// Waits until `pipe` can be read, or `stop` is set (`false`).
+/// Waits until `pipe` can be read (`true`). `false` once `stop` is set, or
+/// once ffmpeg has `exited` and nothing more is buffered: something it started
+/// may hold the pipe open, so its end never comes.
 #[cfg(unix)]
-fn readable(pipe: &impl std::os::fd::AsRawFd, stop: &AtomicBool) -> bool {
+fn readable(pipe: &impl std::os::fd::AsRawFd, stop: &AtomicBool, exited: &AtomicBool) -> bool {
     loop {
         if stop.load(Ordering::Acquire) {
             return false;
         }
+        let gone = exited.load(Ordering::Acquire);
         let mut poll = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd, for the length given.
         if unsafe { libc::poll(&mut poll, 1, 100) } > 0 {
             return true;
+        }
+        if gone {
+            return false;
         }
     }
 }
@@ -753,6 +771,9 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let tail_only = request.tail;
     let to_supervisor = control.clone();
     let reader_stop = stop.0.clone();
+    let exited = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let reader_exited = exited.clone();
     let _ = std::thread::Builder::new().name("video-reader".into()).spawn(move || {
         let length = size.0 as usize * size.1 as usize * 4;
         let mut index = 0u64;
@@ -775,7 +796,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
             let mut filled = 0;
             while filled < length {
                 #[cfg(unix)]
-                if !readable(&stdout, &reader_stop) {
+                if !readable(&stdout, &reader_stop, &reader_exited) {
                     break;
                 }
                 match stdout.read(&mut buffer[filled..]) {
@@ -824,7 +845,22 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     });
     let mut started = false;
     let end = loop {
-        match next_control(&control_rx, (!started).then_some(deadline)) {
+        let next = if started {
+            // Once ffmpeg exits, the reader takes what is buffered and stops.
+            match control_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Control::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                Ok(message) => Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            next_control(&control_rx, Some(deadline))
+        };
+        match next {
             Some(Control::Read(end)) => break end,
             Some(Control::Started) => started = true,
             Some(_) => continue,
@@ -2429,9 +2465,34 @@ pub mod checks {
             .stderr(capture.stdio())
             .status()
             .unwrap();
-        assert!(!status.success(), "stopped at the limit");
-        assert!(capture.len() <= MAX_OUTPUT_BYTES, "{}", capture.len());
-        assert!(capture.all(MAX_OUTPUT_BYTES - 1).is_err(), "refused, not cut short");
+        use std::os::unix::process::ExitStatusExt;
+        // A failed write, not a signal: no crash, no core dump.
+        assert!(!status.success() && status.signal().is_none(), "{status:?}");
+        assert_eq!(capture.len(), MAX_OUTPUT_BYTES + 1, "one byte past the cap shows the overflow");
+        assert!(capture.all(MAX_OUTPUT_BYTES).is_err(), "refused, not cut short");
+
+        // An inherited lower limit stays: limits are only lowered.
+        let capture = Capture::new().unwrap();
+        let mut command = Command::new("sh");
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: only setrlimit between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    let limit = libc::rlimit { rlim_cur: 512 * 1024, rlim_max: 512 * 1024 };
+                    libc::setrlimit(libc::RLIMIT_FSIZE, &limit);
+                    Ok(())
+                });
+            }
+        }
+        let status = limit_output(&mut command)
+            .args(["-c", "exec head -c 600000 /dev/zero >&2"])
+            .stdout(Stdio::null())
+            .stderr(capture.stdio())
+            .status()
+            .unwrap();
+        assert!(!status.success() && status.signal().is_none(), "{status:?}");
+        assert_eq!(capture.len(), 512 * 1024);
 
         let capture = Capture::new().unwrap();
         let mut child = Command::new("sh")
@@ -2470,5 +2531,29 @@ pub mod checks {
             "the reader still holds the queue"
         );
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    /// ffmpeg is done, but something it started keeps the frame pipe open:
+    /// the run still ends (frames, then the end) and frees its slot.
+    #[cfg(target_os = "linux")]
+    pub fn a_finished_decoder_ends_while_its_pipe_is_held() {
+        let dir = TempDir::new();
+        let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero\n(sleep 5) &\nexit 0", 64 * 36 * 4 * 2));
+        let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
+        let (wake, _woken) = async_channel::bounded(1);
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), tail: false };
+        let started = Instant::now();
+        let decoder = spawn_waiting(&tools, request, wake);
+        let mut frames = 0;
+        loop {
+            match decoder.frames.recv_timeout(Duration::from_secs(4)).expect("the end before the pipe closes") {
+                Message::Frame(_) => frames += 1,
+                Message::End => break,
+                Message::Failed(message) => panic!("{message}"),
+            }
+        }
+        assert_eq!(frames, 2);
+        wait_for("the slot to be released", || decoder.shared.released.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }
