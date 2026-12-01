@@ -1753,6 +1753,7 @@ video_checks!(
     without_a_duration_the_loop_starts_at_the_end,
     an_underestimated_end_drops_the_prefetch,
     a_gpu_failure_is_remembered_for_the_file,
+    a_gpu_failure_midway_goes_on_the_ordinary_way,
     the_gpu_chain_resizes_on_the_gpu,
     #[cfg(target_os = "linux")]
     a_failed_gpu_attempt_falls_back_unseen,

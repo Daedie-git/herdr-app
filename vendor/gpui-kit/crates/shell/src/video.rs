@@ -341,6 +341,8 @@ pub(crate) struct DecoderShared {
     probe: Mutex<Option<Probe>>,
     /// The GPU attempt failed for this file: its later runs skip it.
     gpu_failed: AtomicBool,
+    /// The frames come from the GPU attempt.
+    on_gpu: AtomicBool,
     /// Set once the supervisor is done and its decoder slot is free; its
     /// children are killed by then, and reaped whenever they exit.
     released: AtomicBool,
@@ -807,6 +809,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
             continue;
         }
         let retry = gpu;
+        shared.on_gpu.store(gpu, Ordering::Relaxed);
         // Each attempt has the whole startup deadline.
         let deadline = Instant::now() + tools.startup;
         let stderr = match Capture::new() {
@@ -956,9 +959,13 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
         };
         let end = end.expect("read before the exit");
         let ok = matches!((&end, &status), (ReadEnd::Clean, Ok(status)) if status.success());
-        if retry && !started && !ok && end != ReadEnd::Dropped {
+        if retry && !ok && end != ReadEnd::Dropped {
             give_up_gpu(&stderr);
-            continue;
+            if !started {
+                continue;
+            }
+            // Failed on the GPU after its first frames (out of GPU memory, say):
+            // the playback goes on the ordinary way, see `Playback::drain`.
         }
         match (end, status) {
             (ReadEnd::Dropped, _) => {}
@@ -1537,6 +1544,14 @@ impl Playback {
                     return;
                 }
                 Message::Failed(message) => {
+                    let on_gpu = self.decoder.borrow().as_ref().is_some_and(|d| d.shared.on_gpu.load(Ordering::Relaxed));
+                    if on_gpu && self.cpu_only {
+                        // The GPU failed this run midway: once more from here,
+                        // the ordinary way (the file is now `cpu_only`).
+                        let at = self.next_position();
+                        self.restart(at);
+                        return;
+                    }
                     self.fail(message);
                     return;
                 }
@@ -2684,6 +2699,30 @@ pub mod checks {
         assert_eq!(h.fakes.len(), 4, "the next loop prefetches from the real end");
     }
 
+    /// The GPU failed midway (out of GPU memory): playing goes on from the
+    /// next frame the ordinary way, without an error.
+    pub fn a_gpu_failure_midway_goes_on_the_ordinary_way() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        h.fakes[0].shared.on_gpu.store(true, Ordering::Relaxed);
+        h.send(Message::Frame(frame(0.0)));
+        h.send(Message::Frame(frame(0.1)));
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(100));
+        h.fakes[0].shared.gpu_failed.store(true, Ordering::Relaxed);
+        h.send(Message::Failed("Cannot allocate memory".into()));
+        let s = h.step(t0 + Duration::from_millis(200));
+        assert!(s.error.is_none());
+        assert_eq!(h.fakes.len(), 2);
+        assert!((h.fakes[1].started - 0.2).abs() < 1e-9 && !h.fakes[1].gpu);
+        assert_eq!(h.shown(), Some(0.1), "the last frame stays meanwhile");
+        // The ordinary way fails too: that is the error.
+        h.send(Message::Failed("still broken".into()));
+        let s = h.step(t0 + Duration::from_millis(300));
+        assert_eq!(s.error.as_deref(), Some("still broken"));
+    }
+
     /// A file whose GPU decoding failed is not tried on the GPU again, nor
     /// is its next loop's prefetch.
     pub fn a_gpu_failure_is_remembered_for_the_file() {
@@ -3051,6 +3090,15 @@ pub mod checks {
         // No CUDA at all: off for the process.
         let (frames, error, _) = run(ffmpeg("nocuda", "echo 'Cannot load libcuda.so.1' >&2; exit 1"), STARTUP);
         assert_eq!((frames.len(), error), (2, None));
+        assert!(CUDA_OFF.load(Ordering::Relaxed));
+        CUDA_OFF.store(false, Ordering::Relaxed);
+        // The GPU fails after its first frame: the error goes up (the playback
+        // goes on the ordinary way), marked as the GPU's, off for good.
+        let midway = script(dir.path(), "midway", &format!(
+            "case \"$*\" in *\"-hwaccel cuda\"*) head -c {frame_bytes} /dev/zero; echo 'CUDA_ERROR_OUT_OF_MEMORY' >&2; exit 1 ;; esac\nhead -c {frame_bytes} /dev/zero"
+        ));
+        let (frames, error, failed) = run(midway, STARTUP);
+        assert_eq!((frames.len(), error.is_some(), failed), (1, true, true));
         assert!(CUDA_OFF.load(Ordering::Relaxed));
         CUDA_OFF.store(false, Ordering::Relaxed);
         // Both chains fail: one error, the ordinary chain's.
