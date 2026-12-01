@@ -1758,6 +1758,9 @@ video_checks!(
     a_recovery_that_cannot_seek_goes_from_the_start,
     a_stuck_decoder_is_restarted_once_then_reported,
     a_recovery_after_losing_cuda_decodes_in_software,
+    a_recovery_skip_stays_with_its_run,
+    #[cfg(target_os = "linux")]
+    a_run_lives_only_while_it_reads,
     a_slow_loop_opening_is_not_a_hang,
     the_turn_is_decided_once,
     #[cfg(unix)]
