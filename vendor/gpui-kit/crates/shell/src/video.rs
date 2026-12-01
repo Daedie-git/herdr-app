@@ -97,7 +97,7 @@ pub fn set_tools(cx: &mut App, ffprobe: impl Into<OsString>, ffmpeg: impl Into<O
 }
 
 /// The file a script's path names. Only lexical: this runs in paint, and the
-/// file system is asked on a thread of its own ([`FileCheck`]).
+/// file system is asked off it, before each decoder run ([`FileCheck`]).
 fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     let given = Path::new(path);
     if given.is_absolute() {
@@ -112,22 +112,91 @@ fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(root.join(given))
 }
 
-/// Whether a playback's file is a regular file, asked once on a thread of its
-/// own before any decoder starts: a slow or hung drive then holds no decoder
-/// slot, and a playback dropped meanwhile never sees the answer.
-type FileCheck = Arc<Mutex<Option<Result<(), String>>>>;
+/// How many file checks run at once in one app. A check stuck on a hung drive
+/// holds one of these, never a decoder slot; others queue behind it.
+const MAX_CHECKS: usize = 2;
 
-fn start_file_check(path: PathBuf, wake: async_channel::Sender<()>) -> FileCheck {
-    let check = FileCheck::default();
-    let answer = check.clone();
-    let spawned = std::thread::Builder::new().name("video-file-check".into()).spawn(move || {
-        *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(check_file(&path));
-        let _ = wake.try_send(());
-    });
-    if let Err(error) = spawned {
-        *check.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("video file check did not start: {error}")));
+/// One path's file check: whether it is a regular file, asked off the UI
+/// thread before each decoder run. Players asking for the same path while it
+/// runs share it; a player that stops waiting just drops its `Arc`, and a check
+/// nobody waits for any more is skipped.
+pub(crate) struct FileCheck {
+    path: PathBuf,
+    answer: Mutex<Option<Result<(), String>>>,
+    wakes: Mutex<Vec<async_channel::Sender<()>>>,
+}
+
+impl FileCheck {
+    fn answer(&self) -> Option<Result<(), String>> {
+        self.answer.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[derive(Default)]
+struct Checks {
+    /// Checks asked for and not answered yet, by path.
+    running: std::collections::HashMap<PathBuf, std::sync::Weak<FileCheck>>,
+    queue: std::collections::VecDeque<std::sync::Weak<FileCheck>>,
+    workers: usize,
+}
+
+static CHECKS: Mutex<Option<Checks>> = Mutex::new(None);
+
+/// The check of `path`, joined if one is already under way.
+fn request_check(path: &Path, wake: &async_channel::Sender<()>) -> Arc<FileCheck> {
+    let mut guard = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+    let checks = guard.get_or_insert_with(Checks::default);
+    if let Some(check) = checks.running.get(path).and_then(std::sync::Weak::upgrade)
+        && check.answer().is_none()
+    {
+        check.wakes.lock().unwrap_or_else(|e| e.into_inner()).push(wake.clone());
+        return check;
+    }
+    let check = Arc::new(FileCheck { path: path.to_path_buf(), answer: Mutex::new(None), wakes: Mutex::new(vec![wake.clone()]) });
+    checks.running.insert(path.to_path_buf(), Arc::downgrade(&check));
+    checks.queue.push_back(Arc::downgrade(&check));
+    if checks.workers < MAX_CHECKS {
+        checks.workers += 1;
+        if std::thread::Builder::new().name("video-file-check".into()).spawn(check_files).is_err() {
+            checks.workers -= 1;
+            *check.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err("video file check did not start".into()));
+        }
     }
     check
+}
+
+/// A check worker: answers queued checks until none is left.
+fn check_files() {
+    loop {
+        let next = {
+            let mut guard = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+            let checks = guard.get_or_insert_with(Checks::default);
+            loop {
+                match checks.queue.pop_front() {
+                    None => {
+                        checks.workers -= 1;
+                        break None;
+                    }
+                    Some(check) => match check.upgrade() {
+                        Some(check) => break Some(check),
+                        // Nobody waits for it: skip it.
+                        None => checks.running.retain(|_, check| check.strong_count() > 0),
+                    },
+                }
+            }
+        };
+        let Some(check) = next else { return };
+        let result = check_file(&check.path);
+        *check.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        for wake in check.wakes.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            let _ = wake.try_send(());
+        }
+        let mut guard = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        let checks = guard.get_or_insert_with(Checks::default);
+        if checks.running.get(&check.path).is_some_and(|running| std::ptr::eq(running.as_ptr(), Arc::as_ptr(&check))) {
+            checks.running.remove(&check.path);
+        }
+    }
 }
 
 /// Whether `path` is a regular file that can be read.
@@ -777,8 +846,12 @@ pub(crate) struct Playback {
     _waker: Option<Task<()>>,
     /// Releases the decoder when the window is no longer shown.
     _hidden: Option<gpui::Subscription>,
-    /// The file check no decoder starts before; `None` once passed.
-    file_check: Option<FileCheck>,
+    /// The file check the next decoder run waits for.
+    file_check: Option<Arc<FileCheck>>,
+    /// Whether the file passed its check for the next run.
+    file_checked: bool,
+    /// Off only in tests whose decoders are fakes.
+    check_files: bool,
     /// Deferred callbacks hold a weak reference and check it, so they never
     /// reach a replaced playback.
     pub(crate) alive: Rc<Cell<u64>>,
@@ -816,6 +889,8 @@ impl Playback {
             _waker: waker,
             _hidden: None,
             file_check: None,
+            file_checked: false,
+            check_files: true,
             alive: Rc::new(Cell::new(generation)),
             stats: stats_enabled().then(Stats::default),
         }
@@ -984,20 +1059,31 @@ impl Playback {
             }
         }
 
-        if let Some(check) = &self.file_check {
-            let answer = check.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match answer {
-                Some(Ok(())) => self.file_check = None,
+        // Every decoder run (start, resume, seek, loop, resize) first has the
+        // file checked, off this thread and before taking a decoder slot, and
+        // only for a video on screen: a hidden one stops waiting.
+        if !showing {
+            self.file_check = None;
+        }
+        let wants_decoder = self.state == State::Starting || (self.state == State::Playing && self.loop_at.is_some());
+        if wants_decoder && showing && self.check_files && !self.file_checked && self.decoder.borrow().is_none()
+            && let Ok(path) = &self.source
+        {
+            let check = self.file_check.get_or_insert_with(|| request_check(path, &self.wake));
+            match check.answer() {
+                None => {}
+                Some(Ok(())) => {
+                    self.file_check = None;
+                    self.file_checked = true;
+                }
                 Some(Err(error)) => {
                     self.file_check = None;
                     self.fail(error);
                 }
-                None => {}
             }
         }
-        let wants_decoder = self.file_check.is_none()
-            && (self.state == State::Starting || (self.state == State::Playing && self.loop_at.is_some()));
-        if wants_decoder && showing && self.decoder.borrow().is_none()
+        let wants_decoder = self.state == State::Starting || (self.state == State::Playing && self.loop_at.is_some());
+        if wants_decoder && showing && (self.file_checked || !self.check_files) && self.decoder.borrow().is_none()
             && let Ok(path) = &self.source
         {
             let request = DecodeRequest {
@@ -1009,6 +1095,8 @@ impl Playback {
                 tail: self.tail.is_some(),
             };
             let decoder = spawn(request, self.wake.clone());
+            // The check was for this run; the next one is checked again.
+            self.file_checked &= decoder.is_none();
             self.decoder.replace(decoder);
             self.decoder_area = wanted.area;
         }
@@ -1345,9 +1433,7 @@ fn new_playback(path: &str, keyed: bool, view: gpui::EntityId, window: &mut Wind
             }
         })
     });
-    let check = source.as_ref().ok().map(|path| start_file_check(path.clone(), wake.clone()));
     let mut playback = Playback::new(path.to_owned(), source, wake, waker);
-    playback.file_check = check;
     // A window that is no longer shown paints nothing, so it lets the decoder
     // go here; shown again, the view paints and playing goes on.
     let decoder = Rc::downgrade(&playback.decoder);
@@ -1501,7 +1587,7 @@ pub mod checks {
             let mut probe = probe(CLIP);
             probe.fps = Some(10.0);
             Self {
-                playback: Playback::new("a.mp4".into(), Ok("/a.mp4".into()), wake, None),
+                playback: Playback { check_files: false, ..Playback::new("a.mp4".into(), Ok("/a.mp4".into()), wake, None) },
                 fakes: Vec::new(),
                 probe,
                 wanted: Wanted { looping: true, area: (100, 100), visible: true, ..Wanted::default() },
@@ -2061,32 +2147,66 @@ pub mod checks {
         let decoder = spawn_waiting(&tools, request, wake);
         // No one drains until the end has come.
         wait_for("the wake", || woken.try_recv().is_ok());
-        std::thread::sleep(Duration::from_millis(100));
-        let messages: Vec<_> = decoder.frames.try_iter().collect();
+        let mut messages = Vec::new();
+        while !matches!(messages.last(), Some(Message::End | Message::Failed(_))) {
+            messages.push(decoder.frames.recv_timeout(Duration::from_secs(5)).expect("the end"));
+        }
         assert_eq!(messages.len(), 2, "one frame and the end");
         let Message::Frame(last) = &messages[0] else { panic!("not a frame") };
         assert!((last.pts - (1.0 + (QUEUE_FRAMES * 4 - 1) as f64 / 60.0)).abs() < 1e-9, "{}", last.pts);
         assert!(matches!(messages[1], Message::End));
     }
 
-    pub fn no_decoder_starts_before_the_file_check_passes() {
+    /// The file is checked before every decoder run, only for a video on
+    /// screen, and a check that fails while hidden is no failure.
+    pub fn each_run_checks_its_file_once_shown() {
+        let dir = TempDir::new();
+        let file = dir.path().join("late.mp4");
         let mut h = Harness::new();
-        let check = FileCheck::default();
-        h.playback.file_check = Some(check.clone());
+        h.playback.check_files = true;
+        h.playback.source = Ok(file.clone());
         let t0 = Instant::now();
-        let s = h.step(t0);
-        assert!(h.fakes.is_empty() && s.error.is_none(), "a pending check holds no decoder slot");
-        *check.lock().unwrap() = Some(Ok(()));
+        let settle = |h: &mut Harness, what: &str, done: &dyn Fn(&Harness) -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !done(h) {
+                assert!(Instant::now() < until, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+                h.step(t0);
+            }
+        };
+        // Hidden: nothing is asked of the file system.
+        h.wanted.visible = false;
         h.step(t0);
-        assert_eq!(h.fakes.len(), 1);
-        let mut h = Harness::new();
-        let check = FileCheck::default();
-        h.playback.file_check = Some(check.clone());
-        *check.lock().unwrap() = Some(Err("video `/a.mp4`: gone".into()));
-        let s = h.step(t0);
-        assert!(h.fakes.is_empty());
-        assert_eq!(s.error.as_deref(), Some("video `/a.mp4`: gone"));
-        assert_eq!(h.playback.state(), State::Failed);
+        assert!(h.playback.file_check.is_none() && h.fakes.is_empty());
+        // Published before it shows: it plays.
+        std::fs::write(&file, b"x").unwrap();
+        h.wanted.visible = true;
+        settle(&mut h, "the first run", &|h| h.fakes.len() == 1);
+        h.send(Message::Frame(frame(0.0)));
+        h.step(t0);
+        // Paused, the path becomes a directory: resuming checks it again.
+        h.wanted.paused = true;
+        h.step(t0);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        h.wanted.paused = false;
+        settle(&mut h, "the failed check", &|h| h.playback.state() == State::Failed);
+        assert_eq!(h.fakes.len(), 1, "no decoder ran on a directory");
+    }
+
+    /// Players asking for one path at once share one check.
+    #[cfg(unix)]
+    pub fn checks_of_one_path_are_shared() {
+        let dir = TempDir::new();
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let (wake, _woken) = async_channel::bounded(1);
+        let first = request_check(&file, &wake);
+        let second = request_check(&file, &wake);
+        // Shared while it runs, or answered already.
+        assert!(Arc::ptr_eq(&first, &second) || first.answer().is_some());
+        wait_for("the answer", || second.answer().is_some());
+        assert_eq!(second.answer(), Some(Ok(())));
     }
 
     pub fn turning_looping_off_before_the_loop_shows_stays_on_the_last_frame() {
