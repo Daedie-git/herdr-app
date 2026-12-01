@@ -1753,6 +1753,12 @@ video_checks!(
     #[cfg(unix)]
     a_tail_search_sends_only_the_last_frame,
     #[cfg(target_os = "linux")]
+    a_file_that_never_opens_times_out,
+    #[cfg(target_os = "linux")]
+    a_failure_does_not_wait_for_stderr_to_close,
+    #[cfg(target_os = "linux")]
+    one_reaper_reaps_every_cancelled_child,
+    #[cfg(target_os = "linux")]
     a_cancel_is_heard_after_a_child_closes_its_output,
     #[cfg(unix)]
     real_files_fail_when_damaged_and_play_from_their_start,
