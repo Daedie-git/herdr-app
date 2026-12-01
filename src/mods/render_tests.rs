@@ -1754,6 +1754,15 @@ video_checks!(
     an_underestimated_end_drops_the_prefetch,
     a_gpu_failure_is_remembered_for_the_file,
     a_gpu_failure_midway_goes_on_the_ordinary_way,
+    a_gpu_failure_in_a_tail_search_searches_again,
+    a_recovery_that_cannot_seek_goes_from_the_start,
+    a_stuck_decoder_is_restarted_once_then_reported,
+    only_plain_4_2_0_pictures_go_to_the_gpu,
+    gpu_failures_are_told_apart,
+    #[cfg(target_os = "linux")]
+    a_timed_out_attempt_leaves_no_frame,
+    #[cfg(target_os = "linux")]
+    decoders_die_with_their_owner_and_not_before,
     the_gpu_chain_resizes_on_the_gpu,
     #[cfg(target_os = "linux")]
     a_failed_gpu_attempt_falls_back_unseen,
