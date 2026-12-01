@@ -2468,8 +2468,15 @@ pub mod checks {
         use std::os::unix::process::ExitStatusExt;
         // A failed write, not a signal: no crash, no core dump.
         assert!(!status.success() && status.signal().is_none(), "{status:?}");
-        assert_eq!(capture.len(), MAX_OUTPUT_BYTES + 1, "one byte past the cap shows the overflow");
-        assert!(capture.all(MAX_OUTPUT_BYTES).is_err(), "refused, not cut short");
+        // The limit in effect: ours, or a lower one this process inherited.
+        let mut inherited = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: one valid rlimit to fill.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut inherited) }, 0);
+        let effective = |cap: u64| (inherited.rlim_cur as u64).min(cap);
+        assert_eq!(capture.len(), effective(MAX_OUTPUT_BYTES + 1), "one byte past the cap shows the overflow");
+        if capture.len() > MAX_OUTPUT_BYTES {
+            assert!(capture.all(MAX_OUTPUT_BYTES).is_err(), "refused, not cut short");
+        }
 
         // An inherited lower limit stays: limits are only lowered.
         let capture = Capture::new().unwrap();
@@ -2492,7 +2499,7 @@ pub mod checks {
             .status()
             .unwrap();
         assert!(!status.success() && status.signal().is_none(), "{status:?}");
-        assert_eq!(capture.len(), 512 * 1024);
+        assert_eq!(capture.len(), effective(512 * 1024));
 
         let capture = Capture::new().unwrap();
         let mut child = Command::new("sh")
