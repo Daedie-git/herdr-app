@@ -475,7 +475,8 @@ pub(crate) struct DecoderShared {
     /// software from then on.
     gpu_broke: AtomicBool,
     /// The published run's output has ended: its exit status, waited for by
-    /// the supervisor within its own deadline, decides how it ends.
+    /// the supervisor within its own deadline, decides how it ends (also at a
+    /// loop, which waits for it).
     read_out: AtomicBool,
     /// Set once the supervisor is done and its decoder slot is free; its
     /// children are killed by then, and reaped whenever they exit.
@@ -908,6 +909,17 @@ fn prepare_child(command: &mut Command) -> &mut Command {
     command
 }
 
+/// Whether a cancel was sent (or the decoder dropped), passing over the rest.
+fn cancelled(control: &mpsc::Receiver<Control>) -> bool {
+    loop {
+        match control.try_recv() {
+            Ok(Control::Cancel) | Err(mpsc::TryRecvError::Disconnected) => return true,
+            Ok(_) => {}
+            Err(mpsc::TryRecvError::Empty) => return false,
+        }
+    }
+}
+
 /// How waiting for a child ended. Unless it exited, the caller's [`Reaped`]
 /// kills it; only a timeout may lead to another attempt.
 enum Exit {
@@ -920,7 +932,9 @@ enum Exit {
 /// answering a cancel: a child may close its output long before it exits. A
 /// cancel already sent wins over a deadline that has passed.
 fn exit_or_cancel(child: &mut Child, control: &mpsc::Receiver<Control>, deadline: Option<Instant>) -> Exit {
-    let poll = Duration::from_millis(20);
+    // Fine-grained: a looping video waits for its run's exit at the loop,
+    // which comes some 15 ms after the last frame is read.
+    let poll = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Exit::Status(Ok(status)),
@@ -1020,6 +1034,11 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let (first, fallback) = decode_plan(&probe, request.software);
     for (attempt, decode) in [(0u8, Some(first)), (1u8, fallback)] {
         let Some(decode) = decode else { return };
+        // A fallback is for a decoder still wanted: a cancel sent meanwhile
+        // (while the attempt before it exited, say) wins.
+        if attempt > 0 && cancelled(&control_rx) {
+            return;
+        }
         let retry = decode == Decode::Gpu;
         shared.on_gpu.store(retry, Ordering::Relaxed);
         let stderr = match Capture::new() {
@@ -1741,8 +1760,6 @@ impl Playback {
             let message = match self.pending.take() {
                 Some(frame) => Message::Frame(frame),
                 None => {
-                    // Read before the queue: once set, every frame is queued.
-                    let read_out = self.decoder.borrow().as_ref().is_some_and(|d| d.shared.read_out.load(Ordering::Acquire));
                     let received = self.decoder.borrow().as_ref().and_then(Decoder::try_recv);
                     match received {
                         Some(message) => {
@@ -1760,18 +1777,6 @@ impl Playback {
                                 self.next_plan = RunPlan::default();
                             }
                             message
-                        }
-                        // A looping run whose output ended goes on to the next
-                        // loop once its last frame's time is up, whether or not
-                        // ffmpeg exited: a slow exit holds no loop. An exit
-                        // that came by then decides as usual.
-                        None if read_out
-                            && wanted.looping
-                            && self.tail.is_none()
-                            && self.run_frames > 0
-                            && self.media_time(now).is_some_and(|time| time >= self.next_position() - 0.001) =>
-                        {
-                            Message::End
                         }
                         None => return,
                     }
@@ -4169,8 +4174,9 @@ pub mod checks {
     }
 
     /// A run whose output ended waits for ffmpeg's exit, however slow, within
-    /// the supervisor's deadline: the playing watchdog leaves it alone. A
-    /// looping one goes on to the next loop on time all the same.
+    /// the supervisor's deadline: the playing watchdog leaves it alone. Only
+    /// a clean exit ends it, also at a loop: a failure there is recovered,
+    /// not looped over.
     pub fn a_run_whose_output_ended_waits_for_its_exit() {
         for looping in [false, true] {
             let mut h = Harness::new();
@@ -4184,24 +4190,28 @@ pub mod checks {
             h.step(t0 + Duration::from_millis(350));
             assert_eq!(h.shown(), Some(0.3));
             h.fakes[0].shared.read_out.store(true, Ordering::Release);
+            h.step(t0 + Duration::from_secs(5));
+            assert_eq!((h.playback.state, h.playback.watchdog_tripped, h.playback.loop_at), (State::Playing, false, None));
+            assert_eq!(h.shown(), Some(0.3), "the last frame holds");
             if looping {
-                // The last frame keeps its time, then the next loop opens.
-                h.step(t0 + Duration::from_millis(380));
-                assert!(h.playback.loop_at.is_none());
-                h.step(t0 + Duration::from_millis(410));
-                assert!(h.playback.loop_at.is_some(), "the loop does not wait for the exit");
+                // Out of GPU memory after the last frame read: from where the
+                // picture is, in software.
+                break_gpu(&h.fakes[0]);
+                h.send(Message::Failed("CUDA_ERROR_OUT_OF_MEMORY".into()));
+                h.step(t0 + Duration::from_millis(5100));
+                let run = h.fakes.last().unwrap();
+                assert_eq!((run.started, run.software, h.playback.loop_at), (0.4, true, None));
                 continue;
             }
-            h.step(t0 + Duration::from_secs(5));
-            assert_eq!((h.playback.state, h.playback.watchdog_tripped, h.fakes.len()), (State::Playing, false, 1));
             h.send(Message::End);
             h.step(t0 + Duration::from_millis(5100));
             assert_eq!(h.playback.state, State::Ended);
         }
     }
 
-    /// A cancel sent by the time the exit deadline passes is a cancel: the
-    /// decoder launches nothing more.
+    /// A cancel sent by the time the exit deadline passes, or by the time a
+    /// failed attempt's exit is in, is a cancel: the decoder launches nothing
+    /// more.
     #[cfg(target_os = "linux")]
     pub fn a_cancel_at_the_deadline_launches_nothing() {
         let mut child = prepare_child(&mut Command::new("sleep")).arg("30").spawn().unwrap();
@@ -4213,33 +4223,41 @@ pub mod checks {
         assert!(matches!(exit_or_cancel(&mut child, &control_rx, past), Exit::Cancelled));
         let _ = child.kill();
         let _ = child.wait();
+        let _ = control.send(Control::Alive(0));
+        assert!(!cancelled(&control_rx));
+        let _ = control.send(Control::Alive(0));
+        let _ = control.send(Control::Cancel);
+        assert!(cancelled(&control_rx));
 
         // Through a decoder: the GPU attempt closes its output and lingers,
-        // and the decoder is dropped around its deadline.
+        // or fails just before its deadline, and the decoder is dropped
+        // around then.
         let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new();
         let trace = dir.path().join("trace");
-        let ffmpeg = script(dir.path(), "ffmpeg", &format!(
-            "case \"$*\" in *\"-hwaccel cuda\"*) echo gpu >> {0}; exec 1>&- ;; *) echo software >> {0} ;; esac\nexec sleep 2",
-            trace.display()
-        ));
         let startup = Duration::from_millis(150);
-        let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup };
-        for late in [0, 2, 4, 6, 8, 10] {
-            let _ = std::fs::remove_file(&trace);
-            let (wake, _woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), software: false, skip_before: None, tail: false };
-            let decoder = spawn_waiting(&tools, request, wake);
-            let shared = decoder.shared.clone();
-            wait_for("the GPU attempt", || trace.exists());
-            std::thread::sleep(startup - Duration::from_millis(5) + Duration::from_millis(late));
-            let before = std::fs::read_to_string(&trace).unwrap();
-            drop(decoder);
-            wait_for("the slot", || shared.released.load(Ordering::Acquire));
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(std::fs::read_to_string(&trace).unwrap(), before, "launched after the drop ({late} ms late)");
-            *GPU_COOLDOWN.lock().unwrap() = None;
-            CUDA_OFF.store(false, Ordering::Relaxed);
+        for (name, gpu) in [("linger", "exec 1>&-"), ("fail", "exec 1>&-; sleep 0.14; exit 1")] {
+            let ffmpeg = script(dir.path(), name, &format!(
+                "case \"$*\" in *\"-hwaccel cuda\"*) echo gpu >> {0}; {gpu} ;; *) echo software >> {0} ;; esac\nexec sleep 2",
+                trace.display()
+            ));
+            let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup };
+            for late in [0, 2, 4, 6, 8, 10] {
+                let _ = std::fs::remove_file(&trace);
+                let (wake, _woken) = async_channel::bounded(1);
+                let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), software: false, skip_before: None, tail: false };
+                let decoder = spawn_waiting(&tools, request, wake);
+                let shared = decoder.shared.clone();
+                wait_for("the GPU attempt", || trace.exists());
+                std::thread::sleep(startup - Duration::from_millis(5) + Duration::from_millis(late));
+                let before = std::fs::read_to_string(&trace).unwrap();
+                drop(decoder);
+                wait_for("the slot", || shared.released.load(Ordering::Acquire));
+                std::thread::sleep(Duration::from_millis(50));
+                assert_eq!(std::fs::read_to_string(&trace).unwrap(), before, "{name}: launched after the drop ({late} ms late)");
+                *GPU_COOLDOWN.lock().unwrap() = None;
+                CUDA_OFF.store(false, Ordering::Relaxed);
+            }
         }
     }
 }
