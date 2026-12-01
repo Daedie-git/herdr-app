@@ -97,7 +97,7 @@ pub fn set_tools(cx: &mut App, ffprobe: impl Into<OsString>, ffmpeg: impl Into<O
 }
 
 /// The file a script's path names. Only lexical: this runs in paint, and the
-/// file system is asked on the decoder's thread ([`check_file`]).
+/// file system is asked on a thread of its own ([`FileCheck`]).
 fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     let given = Path::new(path);
     if given.is_absolute() {
@@ -110,6 +110,24 @@ fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
         return Err(format!("video `{path}` is outside the application directory"));
     }
     Ok(root.join(given))
+}
+
+/// Whether a playback's file is a regular file, asked once on a thread of its
+/// own before any decoder starts: a slow or hung drive then holds no decoder
+/// slot, and a playback dropped meanwhile never sees the answer.
+type FileCheck = Arc<Mutex<Option<Result<(), String>>>>;
+
+fn start_file_check(path: PathBuf, wake: async_channel::Sender<()>) -> FileCheck {
+    let check = FileCheck::default();
+    let answer = check.clone();
+    let spawned = std::thread::Builder::new().name("video-file-check".into()).spawn(move || {
+        *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(check_file(&path));
+        let _ = wake.try_send(());
+    });
+    if let Err(error) = spawned {
+        *check.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("video file check did not start: {error}")));
+    }
+    check
 }
 
 /// Whether `path` is a regular file that can be read.
@@ -339,6 +357,9 @@ pub(crate) struct DecodeRequest {
     /// The drawn box, in device pixels.
     area: (u32, u32),
     verbose: bool,
+    /// Send only the last frame, just before the end: a seek past the end
+    /// looking for the last picture. Nothing waits on a full queue meanwhile.
+    tail: bool,
 }
 
 /// One running decoder's share of [`MAX_DECODERS`]; released when its
@@ -505,10 +526,6 @@ fn supervise(job: Job) {
         let _ = wake.try_send(());
     };
 
-    // Off the UI thread: the path may sit on a slow or hung drive.
-    if let Err(error) = check_file(&request.path) {
-        return fail(error);
-    }
 
     let probe = match request.probe {
         Some(probe) => probe,
@@ -570,10 +587,22 @@ fn supervise(job: Job) {
     let reader_frames = frames.clone();
     let reader_wake = wake.clone();
     let start = request.start;
+    let tail_only = request.tail;
     let to_supervisor = control.clone();
     let _ = std::thread::Builder::new().name("video-reader".into()).spawn(move || {
         let length = size.0 as usize * size.1 as usize * 4;
         let mut index = 0u64;
+        let mut newest: Option<(u64, Vec<u8>)> = None;
+        let send = |index: u64, buffer: Vec<u8>| -> Result<(), ()> {
+            let image = image::RgbaImage::from_raw(size.0, size.1, buffer).ok_or(())?;
+            let frame = VideoFrame {
+                pts: start + index as f64 / fps,
+                image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])),
+            };
+            reader_frames.send(Message::Frame(frame)).map_err(|_| ())?;
+            let _ = reader_wake.try_send(());
+            Ok(())
+        };
         let end = loop {
             let mut buffer = vec![0u8; length];
             let mut filled = 0;
@@ -586,23 +615,34 @@ fn supervise(job: Job) {
                 }
             }
             if filled == 0 {
+                if let Some((index, buffer)) = newest.take()
+                    && send(index, buffer).is_err()
+                {
+                    break ReadEnd::Dropped;
+                }
                 break ReadEnd::Clean;
             }
             if filled < length {
                 break ReadEnd::Short;
             }
-            let Some(image) = image::RgbaImage::from_raw(size.0, size.1, buffer) else {
-                break ReadEnd::Short;
-            };
-            let frame = VideoFrame {
-                pts: start + index as f64 / fps,
-                image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])),
-            };
-            if reader_frames.send(Message::Frame(frame)).is_err() {
-                break ReadEnd::Dropped;
-            }
-            if index == 0 {
-                let _ = reader_wake.try_send(());
+            if tail_only {
+                newest = Some((index, buffer));
+            } else if index == 0 {
+                // The first frame wakes the view: it may be paused or starting.
+                if send(index, buffer).is_err() {
+                    break ReadEnd::Dropped;
+                }
+            } else {
+                let Some(image) = image::RgbaImage::from_raw(size.0, size.1, buffer) else {
+                    break ReadEnd::Short;
+                };
+                let frame = VideoFrame {
+                    pts: start + index as f64 / fps,
+                    image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])),
+                };
+                if reader_frames.send(Message::Frame(frame)).is_err() {
+                    break ReadEnd::Dropped;
+                }
             }
             index += 1;
         };
@@ -737,6 +777,8 @@ pub(crate) struct Playback {
     _waker: Option<Task<()>>,
     /// Releases the decoder when the window is no longer shown.
     _hidden: Option<gpui::Subscription>,
+    /// The file check no decoder starts before; `None` once passed.
+    file_check: Option<FileCheck>,
     /// Deferred callbacks hold a weak reference and check it, so they never
     /// reach a replaced playback.
     pub(crate) alive: Rc<Cell<u64>>,
@@ -773,6 +815,7 @@ impl Playback {
             wake,
             _waker: waker,
             _hidden: None,
+            file_check: None,
             alive: Rc::new(Cell::new(generation)),
             stats: stats_enabled().then(Stats::default),
         }
@@ -905,6 +948,11 @@ impl Playback {
             self.stop_decoder();
         }
 
+        // Looping turned off before the next run showed: stay on the last frame.
+        if self.loop_at.is_some() && !wanted.looping {
+            self.end();
+        }
+
         if matches!(self.state, State::Starting | State::Playing) && showing {
             self.drain(wanted, now, &mut step);
         }
@@ -936,7 +984,19 @@ impl Playback {
             }
         }
 
-        let wants_decoder = self.state == State::Starting || (self.state == State::Playing && self.loop_at.is_some());
+        if let Some(check) = &self.file_check {
+            let answer = check.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match answer {
+                Some(Ok(())) => self.file_check = None,
+                Some(Err(error)) => {
+                    self.file_check = None;
+                    self.fail(error);
+                }
+                None => {}
+            }
+        }
+        let wants_decoder = self.file_check.is_none()
+            && (self.state == State::Starting || (self.state == State::Playing && self.loop_at.is_some()));
         if wants_decoder && showing && self.decoder.borrow().is_none()
             && let Ok(path) = &self.source
         {
@@ -946,6 +1006,7 @@ impl Playback {
                 start: self.start,
                 area: wanted.area,
                 verbose: self.stats.is_some(),
+                tail: self.tail.is_some(),
             };
             let decoder = spawn(request, self.wake.clone());
             self.decoder.replace(decoder);
@@ -1185,9 +1246,6 @@ impl gpui::Element for VideoElement {
             (f32::from(bounds.size.height) * scale).round().max(0.0) as u32,
         );
         self.wanted.area = area;
-        // Wholly clipped away (scrolled off, outside an overflow-hidden
-        // parent): it decodes nothing and shows nothing.
-        self.wanted.visible = window.is_visible() && !window.content_mask().bounds.intersect(&bounds).is_empty();
         let view = window.current_view();
         let (step, alive, generation) = window.with_element_state::<Playback, _>(id, |playback, window| {
             let mut playback = match playback {
@@ -1195,21 +1253,21 @@ impl gpui::Element for VideoElement {
                 // Another source under the same id starts from nothing.
                 _ => new_playback(&self.path, self.keyed, view, window, cx),
             };
+            // Where the picture lands; wholly clipped away (scrolled off,
+            // outside an overflow-hidden parent, only its letterbox showing),
+            // it decodes nothing and shows nothing.
+            let picture = playback.display().map_or(bounds, |display| fit(bounds, display));
+            self.wanted.visible = window.is_visible() && !window.content_mask().bounds.intersect(&picture).is_empty();
             let tools = cx.try_global::<Sources>().map(|s| s.tools.clone()).unwrap_or_default();
             let step = playback.step(&self.wanted, Instant::now(), &mut |request, wake| {
                 Decoder::spawn(&tools, request, wake)
             });
             if let Some(image) = &step.image {
                 let size = image.size(0);
-                let (w, h) = playback
+                let display = playback
                     .display()
                     .unwrap_or((f64::from(size.width.0), f64::from(size.height.0)));
-                let (bw, bh) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
-                let fit = (bw / w).min(bh / h);
-                let drawn = gpui::size(gpui::px((w * fit) as f32), gpui::px((h * fit) as f32));
-                let origin = bounds.origin
-                    + gpui::point((bounds.size.width - drawn.width) / 2.0, (bounds.size.height - drawn.height) / 2.0);
-                let drawn = Bounds::new(origin, drawn);
+                let drawn = fit(bounds, display);
                 let started = Instant::now();
                 if let Err(error) = window.paint_image(drawn, drawn, Corners::default(), image.clone(), 0, false) {
                     tracing::warn!("video frame not painted: {error}");
@@ -1255,6 +1313,17 @@ impl gpui::Element for VideoElement {
     }
 }
 
+/// A picture of `display` aspect fitted inside `bounds`, centered.
+fn fit(bounds: Bounds<Pixels>, display: (f64, f64)) -> Bounds<Pixels> {
+    let (w, h) = display;
+    let (bw, bh) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
+    let scale = (bw / w).min(bh / h);
+    let drawn = gpui::size(gpui::px((w * scale) as f32), gpui::px((h * scale) as f32));
+    let origin = bounds.origin
+        + gpui::point((bounds.size.width - drawn.width) / 2.0, (bounds.size.height - drawn.height) / 2.0);
+    Bounds::new(origin, drawn)
+}
+
 fn new_playback(path: &str, keyed: bool, view: gpui::EntityId, window: &mut Window, cx: &mut App) -> Playback {
     let source = if !keyed {
         Err("video(path) needs .id(name)".to_owned())
@@ -1276,7 +1345,9 @@ fn new_playback(path: &str, keyed: bool, view: gpui::EntityId, window: &mut Wind
             }
         })
     });
+    let check = source.as_ref().ok().map(|path| start_file_check(path.clone(), wake.clone()));
     let mut playback = Playback::new(path.to_owned(), source, wake, waker);
+    playback.file_check = check;
     // A window that is no longer shown paints nothing, so it lets the decoder
     // go here; shown again, the view paints and playing goes on.
     let decoder = Rc::downgrade(&playback.decoder);
@@ -1809,7 +1880,7 @@ pub mod checks {
             ffmpeg: script(dir.path(), "ffmpeg", &format!("echo $$ > {}\nexec cat /dev/zero", pids.display())),
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: video_file(&dir), probe: None, start: 0.0, area: (64, 36), verbose: false };
+        let request = || DecodeRequest { path: video_file(&dir), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
         let decoder = spawn_waiting(&tools, request, wake);
         wait_for("a frame", || decoder.frames.try_recv().is_ok());
         let shared = decoder.shared.clone();
@@ -1834,7 +1905,7 @@ pub mod checks {
             ffmpeg: script(dir.path(), "ffmpeg", "exit 1"),
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: video_file(&dir), probe: None, start: 0.0, area: (64, 36), verbose: false };
+        let request = || DecodeRequest { path: video_file(&dir), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
         let decoder = spawn_waiting(&tools, request, wake);
         let shared = decoder.shared.clone();
         wait_for("ffprobe's pid", || std::fs::read_to_string(&pids).is_ok_and(|s| s.ends_with('\n')));
@@ -1853,7 +1924,7 @@ pub mod checks {
         let run = |ffmpeg: OsString| {
             let tools = Tools { ffprobe: "unused".into(), ffmpeg };
             let (wake, woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: video_file(&dir), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), verbose: false };
+            let request = || DecodeRequest { path: video_file(&dir), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), verbose: false, tail: false };
             let decoder = spawn_waiting(&tools, request, wake);
             let mut frames = 0;
             loop {
@@ -1910,6 +1981,7 @@ pub mod checks {
                 start: 0.0,
                 area: (64, 36),
                 verbose: false,
+                tail: false,
             };
             let decoder = spawn_waiting(&tools, request, wake);
             let shared = decoder.shared.clone();
@@ -1959,7 +2031,7 @@ pub mod checks {
 
         let run = |path: &Path| {
             let (wake, _woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (64, 48), verbose: false };
+            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (64, 48), verbose: false, tail: false };
             let decoder = spawn_waiting(&Tools::default(), request, wake);
             let mut frames = 0;
             loop {
@@ -1974,5 +2046,74 @@ pub mod checks {
         assert!(error.is_some(), "a truncated MP4 ended cleanly after {frames} frames");
         let (frames, error) = run(&raw);
         assert!(error.is_none() && frames > 0, "raw H.264: {frames} frames, {error:?}");
+    }
+
+    /// A seek past the end, from many queuefuls before it: the worker sends
+    /// the last frame alone, with a wake, and nothing waits for a paint.
+    #[cfg(unix)]
+    pub fn a_tail_search_sends_only_the_last_frame() {
+        let dir = TempDir::new();
+        let frame_bytes = 64 * 36 * 4;
+        let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero", frame_bytes * (QUEUE_FRAMES * 4)));
+        let tools = Tools { ffprobe: "unused".into(), ffmpeg };
+        let (wake, woken) = async_channel::bounded(1);
+        let request = || DecodeRequest { path: video_file(&dir), probe: Some(probe(CLIP)), start: 1.0, area: (64, 36), verbose: false, tail: true };
+        let decoder = spawn_waiting(&tools, request, wake);
+        // No one drains until the end has come.
+        wait_for("the wake", || woken.try_recv().is_ok());
+        std::thread::sleep(Duration::from_millis(100));
+        let messages: Vec<_> = decoder.frames.try_iter().collect();
+        assert_eq!(messages.len(), 2, "one frame and the end");
+        let Message::Frame(last) = &messages[0] else { panic!("not a frame") };
+        assert!((last.pts - (1.0 + (QUEUE_FRAMES * 4 - 1) as f64 / 60.0)).abs() < 1e-9, "{}", last.pts);
+        assert!(matches!(messages[1], Message::End));
+    }
+
+    pub fn no_decoder_starts_before_the_file_check_passes() {
+        let mut h = Harness::new();
+        let check = FileCheck::default();
+        h.playback.file_check = Some(check.clone());
+        let t0 = Instant::now();
+        let s = h.step(t0);
+        assert!(h.fakes.is_empty() && s.error.is_none(), "a pending check holds no decoder slot");
+        *check.lock().unwrap() = Some(Ok(()));
+        h.step(t0);
+        assert_eq!(h.fakes.len(), 1);
+        let mut h = Harness::new();
+        let check = FileCheck::default();
+        h.playback.file_check = Some(check.clone());
+        *check.lock().unwrap() = Some(Err("video `/a.mp4`: gone".into()));
+        let s = h.step(t0);
+        assert!(h.fakes.is_empty());
+        assert_eq!(s.error.as_deref(), Some("video `/a.mp4`: gone"));
+        assert_eq!(h.playback.state(), State::Failed);
+    }
+
+    pub fn turning_looping_off_before_the_loop_shows_stays_on_the_last_frame() {
+        let mut h = Harness::new();
+        h.probe.fps = Some(1.0);
+        let t0 = Instant::now();
+        h.step(t0);
+        h.send(Message::Frame(frame(0.0)));
+        h.send(Message::Frame(frame(1.0)));
+        h.send(Message::End);
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(1000));
+        assert_eq!(h.shown(), Some(1.0));
+        assert_eq!(h.fakes.len(), 2, "the next run decodes ahead");
+        h.send(Message::Frame(frame(0.0)));
+        h.wanted.looping = false;
+        let s = h.step(t0 + Duration::from_millis(2500));
+        assert_eq!(h.shown(), Some(1.0));
+        assert_eq!(h.playback.state(), State::Ended);
+        assert!(!s.animate && h.playback.decoder.borrow().is_none());
+        assert_eq!(h.fakes.len(), 2);
+    }
+
+    pub fn a_picture_fits_its_box_centered() {
+        let bounds = Bounds::new(gpui::point(gpui::px(10.), gpui::px(20.)), gpui::size(gpui::px(100.), gpui::px(400.)));
+        let picture = fit(bounds, (16.0, 9.0));
+        assert_eq!(picture.size, gpui::size(gpui::px(100.), gpui::px(56.25)));
+        assert_eq!(picture.origin, gpui::point(gpui::px(10.), gpui::px(20. + (400. - 56.25) / 2.)));
     }
 }
