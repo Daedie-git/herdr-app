@@ -1757,6 +1757,15 @@ video_checks!(
     a_gpu_failure_in_a_tail_search_searches_again,
     a_recovery_that_cannot_seek_goes_from_the_start,
     a_stuck_decoder_is_restarted_once_then_reported,
+    a_recovery_after_losing_cuda_decodes_in_software,
+    a_slow_loop_opening_is_not_a_hang,
+    the_turn_is_decided_once,
+    #[cfg(unix)]
+    a_decoder_passes_over_frames_shown_before,
+    #[cfg(target_os = "linux")]
+    a_request_made_before_a_cooldown_keeps_off_the_gpu,
+    #[cfg(target_os = "linux")]
+    a_stuck_last_frame_search_does_not_hang,
     the_gpu_chain_follows_the_chroma_and_the_display_matrix,
     gpu_failures_are_told_apart,
     #[cfg(target_os = "linux")]
