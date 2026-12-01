@@ -973,6 +973,14 @@ pub(crate) struct Playback {
     /// first frame is there at the loop point (starting ffmpeg with hardware
     /// decoding takes a fifth of a second). Dropped with `decoder`.
     next: Rc<RefCell<Option<Decoder>>>,
+    /// The box `next` was started for.
+    next_area: (u32, u32),
+    /// The running decoder was `next`, and has not given a frame yet: if it
+    /// fails or ends now, the loop is opened once more the ordinary way.
+    promoted: bool,
+    /// Where the video ended last time: the file's duration may run past its
+    /// picture (longer audio).
+    end_seen: Option<f64>,
     /// Where the next decoder run starts.
     start: f64,
     /// The box the running decoder was sized for.
@@ -1022,6 +1030,9 @@ impl Playback {
             state,
             decoder: Rc::new(RefCell::new(None)),
             next: Rc::new(RefCell::new(None)),
+            next_area: (0, 0),
+            promoted: false,
+            end_seen: None,
             start: 0.0,
             decoder_area: (0, 0),
             pending: None,
@@ -1080,6 +1091,7 @@ impl Playback {
     fn stop_decoder(&mut self) {
         self.decoder.replace(None);
         self.next.replace(None);
+        self.promoted = false;
         self.pending = None;
     }
 
@@ -1211,26 +1223,34 @@ impl Playback {
             }
         }
 
-        // Shortly before a looping run ends, the next one starts decoding.
+        // Shortly before a looping run ends, the next one starts decoding:
+        // when the frames shown, not the clock, near the end. A run that stops
+        // giving frames holds no second decoder.
+        let stalled = self.media_time(now).is_some_and(|time| time - self.position() > 1.0 / self.rate() + PREFETCH.as_secs_f64());
+        if stalled && self.loop_at.is_none() {
+            self.next.replace(None);
+        }
         if self.state == State::Playing
             && wanted.looping
             && showing
+            && !stalled
             && self.loop_at.is_none()
             && self.tail.is_none()
             && self.decoder.borrow().is_some()
             && self.next.borrow().is_none()
-            && let (Some(duration), Some(time), Ok(path)) =
-                (self.probe.as_ref().and_then(|p| p.duration), self.media_time(now), &self.source)
-            && duration - time < PREFETCH.as_secs_f64()
+            && let (Some(end), Ok(path)) = (self.end_seen.or(self.probe.as_ref().and_then(|p| p.duration)), &self.source)
+            && end - self.position() < PREFETCH.as_secs_f64()
         {
+            // The running decoder's size: a passing resize is not settled.
             let request = DecodeRequest {
                 path: path.clone(),
                 probe: self.probe.clone(),
                 start: 0.0,
-                area: wanted.area,
+                area: self.decoder_area,
                 tail: false,
             };
             let next = spawn(request, self.wake.clone());
+            self.next_area = self.decoder_area;
             self.next.replace(next);
         }
 
@@ -1350,6 +1370,13 @@ impl Playback {
                         self.present(frame, step);
                     }
                 },
+                Message::End | Message::Failed(_) if self.promoted && self.run_frames == 0 => {
+                    // The prefetched run gave nothing: open the loop once more
+                    // the ordinary way (below, in this paint).
+                    self.promoted = false;
+                    self.decoder.replace(None);
+                    return;
+                }
                 Message::End => {
                     if let Some(tail) = self.tail.take() {
                         match tail {
@@ -1368,13 +1395,20 @@ impl Playback {
                         // The last frame stays for its whole duration; the next
                         // run starts decoding now.
                         let shown_until = self.position() + 1.0 / self.rate();
+                        self.end_seen = Some(shown_until);
                         let next = self.next.replace(None);
                         self.stop_decoder();
-                        // Prefetched: its first frames are already waiting.
-                        self.decoder.replace(next);
                         self.run_frames = 0;
                         self.start = 0.0;
                         self.loop_at = Some(shown_until);
+                        if let Some(next) = next {
+                            // Prefetched: its first frames may be waiting, and
+                            // may be due already.
+                            self.decoder.replace(Some(next));
+                            self.decoder_area = self.next_area;
+                            self.promoted = true;
+                            continue;
+                        }
                     } else if wanted.looping && self.run_frames == 0 && self.start > 0.0 {
                         // Sought past the end: start over.
                         self.restart(0.0);
@@ -1720,6 +1754,7 @@ pub mod checks {
     struct Fake {
         frames: mpsc::SyncSender<Message>,
         started: f64,
+        area: (u32, u32),
     }
 
     fn frame(pts: f64) -> VideoFrame {
@@ -1754,7 +1789,7 @@ pub mod checks {
                 let (control, _) = mpsc::channel();
                 let shared = Arc::new(DecoderShared::default());
                 *shared.probe.lock().unwrap() = Some(probe.clone());
-                fakes.push(Fake { frames: frames_tx, started: request.start });
+                fakes.push(Fake { frames: frames_tx, started: request.start, area: request.area });
                 Some(Decoder { frames, control, shared })
             })
         }
@@ -2409,6 +2444,99 @@ pub mod checks {
         assert_eq!(h.shown(), Some(1.9));
         assert!(!s.animate);
         assert_eq!(h.fakes.len(), 2);
+    }
+
+    /// The prefetched run failed (the file was briefly gone): the loop opens
+    /// once more the ordinary way, and fails only if that fails too.
+    pub fn a_failed_prefetch_opens_the_loop_again() {
+        for second_fails in [false, true] {
+            let (mut h, t0) = near_the_loop();
+            let _ = h.fakes[1].frames.send(Message::Failed("could not open".into()));
+            let _ = h.fakes[0].frames.send(Message::End);
+            let s = h.step(t0 + Duration::from_millis(1900));
+            assert!(s.error.is_none());
+            assert_eq!(h.fakes.len(), 3, "an ordinary run at the loop point");
+            assert_eq!(h.fakes[2].started, 0.0);
+            if second_fails {
+                let _ = h.fakes[2].frames.send(Message::Failed("still gone".into()));
+                let s = h.step(t0 + Duration::from_millis(2000));
+                assert_eq!(s.error.as_deref(), Some("still gone"));
+                assert_eq!(h.playback.state(), State::Failed);
+            } else {
+                let _ = h.fakes[2].frames.send(Message::Frame(frame(0.0)));
+                h.step(t0 + Duration::from_millis(2000));
+                assert_eq!(h.shown(), Some(0.0));
+                assert_eq!(h.playback.state(), State::Playing);
+            }
+        }
+    }
+
+    /// A run that stops giving frames does not start (or keep) a second one.
+    pub fn a_stalled_run_holds_no_prefetch() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        h.send(Message::Frame(frame(0.0)));
+        h.step(t0);
+        h.step(t0 + Duration::from_secs(60));
+        assert_eq!(h.fakes.len(), 1, "the clock passed the end, the frames did not");
+
+        let (mut h, t0) = near_the_loop();
+        // Frames up to 1.9 are queued; drain them, then nothing more comes.
+        h.step(t0 + Duration::from_millis(1900));
+        assert!(h.playback.next.borrow().is_some());
+        h.step(t0 + Duration::from_millis(3500));
+        assert!(h.playback.next.borrow().is_none(), "released while the run is stuck");
+        assert_eq!(h.fakes.len(), 2);
+    }
+
+    /// A passing resize on the prefetch paint does not size the next loop.
+    pub fn a_prefetch_uses_the_running_decoders_size() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..20 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        h.wanted.area = (10, 10);
+        h.step(t0 + Duration::from_millis(1300));
+        assert_eq!(h.fakes.len(), 2);
+        assert_eq!(h.fakes[1].area, (100, 100));
+        assert_eq!(h.playback.next_area, (100, 100));
+    }
+
+    /// The end is read in the same paint as the loop point: the waiting first
+    /// frame of the next loop shows in that paint, not one later.
+    pub fn a_loop_read_late_shows_its_first_frame_at_once() {
+        let (mut h, t0) = near_the_loop();
+        let _ = h.fakes[1].frames.send(Message::Frame(frame(0.0)));
+        let _ = h.fakes[0].frames.send(Message::End);
+        let s = h.step(t0 + Duration::from_millis(2000));
+        assert!(s.fresh);
+        assert_eq!(h.shown(), Some(0.0));
+    }
+
+    /// A file whose duration runs past its picture: later loops prefetch from
+    /// where the picture really ended.
+    pub fn later_loops_prefetch_from_where_the_video_ended() {
+        let mut h = Harness::new();
+        h.probe.duration = Some(5.0);
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..20 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.send(Message::End);
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(1900));
+        assert_eq!(h.fakes.len(), 2, "the first loop: started at the end");
+        for i in 0..20 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0 + Duration::from_millis(2000));
+        h.step(t0 + Duration::from_millis(3300));
+        assert_eq!(h.fakes.len(), 3, "the second: prefetched 0.7 s before the seen end");
     }
 
     pub fn without_a_duration_the_loop_starts_at_the_end() {

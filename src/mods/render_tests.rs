@@ -1751,6 +1751,11 @@ video_checks!(
     a_prefetched_loop_shows_its_first_frame_on_time,
     a_prefetched_loop_is_dropped_when_it_will_not_play,
     without_a_duration_the_loop_starts_at_the_end,
+    a_failed_prefetch_opens_the_loop_again,
+    a_stalled_run_holds_no_prefetch,
+    a_prefetch_uses_the_running_decoders_size,
+    a_loop_read_late_shows_its_first_frame_at_once,
+    later_loops_prefetch_from_where_the_video_ended,
     turning_looping_off_before_the_loop_shows_stays_on_the_last_frame,
     a_picture_fits_its_box_centered,
     #[cfg(unix)]
