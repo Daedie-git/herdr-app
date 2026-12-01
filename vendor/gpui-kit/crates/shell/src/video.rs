@@ -225,8 +225,17 @@ impl Probe {
     }
 }
 
+/// Only what playback reads, so a file's metadata (tags, chapters) never
+/// makes the answer large.
+const PROBE_ENTRIES: &str = "stream=index,codec_type,width,height,sample_aspect_ratio,avg_frame_rate,duration\
+    :stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=rotate:format=duration";
+
+/// The most a child may write to a file (ffprobe's answer, any child's
+/// stderr). ffprobe's answer larger than this is refused, never cut short.
+const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+
 fn ffprobe_args(path: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_streams", "-show_format"]
+    let mut args: Vec<OsString> = ["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_entries", PROBE_ENTRIES]
         .into_iter()
         .map(Into::into)
         .collect();
@@ -234,13 +243,12 @@ fn ffprobe_args(path: &Path) -> Vec<OsString> {
     args
 }
 
-fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f64, verbose: bool) -> Vec<OsString> {
+fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f64) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut push = |s: &str| args.push(s.into());
     push("-nostdin");
     push("-v");
-    // `verbose` names the hardware decoder ffmpeg picked; see `stats`.
-    push(if verbose { "verbose" } else { "error" });
+    push("error");
     push("-protocol_whitelist");
     push("file");
     // A decode error fails the run: a damaged file must not look like its end.
@@ -293,8 +301,6 @@ pub(crate) struct VideoFrame {
 #[derive(Default)]
 pub(crate) struct DecoderShared {
     probe: Mutex<Option<Probe>>,
-    /// The hardware decoder ffmpeg used, when stats are on.
-    hwaccel: Mutex<Option<String>>,
     /// Set once the supervisor is done and its decoder slot is free; its
     /// children are killed by then, and reaped whenever they exit.
     released: AtomicBool,
@@ -339,7 +345,6 @@ pub(crate) struct DecodeRequest {
     start: f64,
     /// The drawn box, in device pixels.
     area: (u32, u32),
-    verbose: bool,
     /// Send only the last frame, just before the end: a seek past the end
     /// looking for the last picture. Nothing waits on a full queue meanwhile.
     tail: bool,
@@ -555,39 +560,67 @@ impl Capture {
         self.0.try_clone().map_or_else(|_| Stdio::null(), Stdio::from)
     }
 
-    /// The end of what the child wrote: at most the last 8 KiB.
-    fn tail(&self) -> String {
-        use std::io::{Seek, SeekFrom};
-        let mut file = &self.0;
-        let length = file.seek(SeekFrom::End(0)).unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(length.saturating_sub(8192)));
-        let mut bytes = Vec::new();
-        let _ = file.take(8192).read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    /// The last line a child wrote, or `fallback`.
-    fn last_error(&self, fallback: String) -> String {
-        self.tail().lines().rev().find(|line| !line.trim().is_empty()).map_or(fallback, str::to_owned)
-    }
-
-    /// At most the first `limit` bytes the child wrote.
-    fn head(&self, limit: u64) -> std::io::Result<Vec<u8>> {
-        use std::io::{Seek, SeekFrom};
-        let mut file = &self.0;
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        file.take(limit).read_to_end(&mut bytes)?;
+    /// `length` bytes from `offset`, without moving the offset the child
+    /// writes at.
+    fn read_at(&self, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; length as usize];
+        let mut filled = 0;
+        while filled < bytes.len() {
+            #[cfg(unix)]
+            let read = std::os::unix::fs::FileExt::read_at(&self.0, &mut bytes[filled..], offset + filled as u64);
+            #[cfg(windows)]
+            let read = std::os::windows::fs::FileExt::seek_read(&self.0, &mut bytes[filled..], offset + filled as u64);
+            match read {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        bytes.truncate(filled);
         Ok(bytes)
     }
 
-    /// The hardware decoder ffmpeg names at `-v verbose`, near the start.
-    fn hwaccel(&self) -> Option<String> {
-        let bytes = self.head(64 * 1024).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
-        let at = text.find("Using auto hwaccel type ")?;
-        Some(text[at + 24..].split_whitespace().next().unwrap_or("").to_owned())
+    fn len(&self) -> u64 {
+        self.0.metadata().map_or(0, |metadata| metadata.len())
     }
+
+    /// The last line a child wrote (from its last 8 KiB), or `fallback`.
+    fn last_error(&self, fallback: String) -> String {
+        let length = self.len();
+        let tail = self.read_at(length.saturating_sub(8192), length.min(8192)).unwrap_or_default();
+        String::from_utf8_lossy(&tail).lines().rev().find(|line| !line.trim().is_empty()).map_or(fallback, str::to_owned)
+    }
+
+    /// Everything the child wrote, or an error above `limit` bytes.
+    fn all(&self, limit: u64) -> Result<Vec<u8>, String> {
+        let length = self.len();
+        if length > limit {
+            return Err(format!("ffprobe said more than {limit} bytes"));
+        }
+        self.read_at(0, length).map_err(|error| error.to_string())
+    }
+}
+
+/// A child's output files stay small: on Unix a child that writes past 1 MiB to
+/// a file is stopped (`SIGXFSZ`) and fails. Frames go through a pipe, which
+/// the limit does not touch.
+fn limit_output(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only `setrlimit`, which is async-signal-safe, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit { rlim_cur: MAX_OUTPUT_BYTES as libc::rlim_t, rlim_max: MAX_OUTPUT_BYTES as libc::rlim_t };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command
 }
 
 /// Waits for a child to exit while still answering a cancel: `None` when
@@ -623,8 +656,34 @@ fn next_control(control: &mpsc::Receiver<Control>, deadline: Option<Instant>) ->
     message.filter(|message| !matches!(message, Control::Cancel))
 }
 
+/// Set when the supervisor leaves, for the frame reader: something ffmpeg
+/// started may hold the frame pipe open after ffmpeg is gone.
+struct Stop(Arc<AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Waits until `pipe` can be read, or `stop` is set (`false`).
+#[cfg(unix)]
+fn readable(pipe: &impl std::os::fd::AsRawFd, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut poll = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd, for the length given.
+        if unsafe { libc::poll(&mut poll, 1, 100) } > 0 {
+            return true;
+        }
+    }
+}
+
 fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let Job { tools, request, frames, control, control_rx, shared, wake } = job;
+    let stop = Stop(Arc::new(AtomicBool::new(false)));
     let fail = |message: String| {
         let _ = frames.try_send(Message::Failed(message));
         let _ = wake.try_send(());
@@ -641,7 +700,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 (Ok(stdout), Ok(stderr)) => (stdout, stderr),
                 (Err(error), _) | (_, Err(error)) => return fail(format!("cannot run ffprobe: {error}")),
             };
-            let child = Command::new(&tools.ffprobe)
+            let child = limit_output(&mut Command::new(&tools.ffprobe))
                 .args(ffprobe_args(&request.path))
                 .stdin(Stdio::null())
                 .stdout(stdout.stdio())
@@ -657,11 +716,8 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 }
                 return;
             };
-            // The JSON for one file is far smaller than this.
             let probe = match status {
-                Ok(status) if status.success() => {
-                    stdout.head(1024 * 1024).map_err(|error| error.to_string()).and_then(|out| parse_probe(&out))
-                }
+                Ok(status) if status.success() => stdout.all(MAX_OUTPUT_BYTES).and_then(|out| parse_probe(&out)),
                 _ => Err(stderr.last_error("ffprobe failed".into())),
             };
             match probe {
@@ -680,8 +736,8 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
         Ok(stderr) => stderr,
         Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
     };
-    let child = Command::new(&tools.ffmpeg)
-        .args(ffmpeg_args(&request.path, &probe, request.start, size, fps, request.verbose))
+    let child = limit_output(&mut Command::new(&tools.ffmpeg))
+        .args(ffmpeg_args(&request.path, &probe, request.start, size, fps))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(stderr.stdio())
@@ -696,6 +752,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let start = request.start;
     let tail_only = request.tail;
     let to_supervisor = control.clone();
+    let reader_stop = stop.0.clone();
     let _ = std::thread::Builder::new().name("video-reader".into()).spawn(move || {
         let length = size.0 as usize * size.1 as usize * 4;
         let mut index = 0u64;
@@ -717,12 +774,19 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
             let mut buffer = vec![0u8; length];
             let mut filled = 0;
             while filled < length {
+                #[cfg(unix)]
+                if !readable(&stdout, &reader_stop) {
+                    break;
+                }
                 match stdout.read(&mut buffer[filled..]) {
                     Ok(0) => break,
                     Ok(n) => filled += n,
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
+            }
+            if reader_stop.load(Ordering::Acquire) {
+                break ReadEnd::Dropped;
             }
             if filled == 0 {
                 if let Some((index, buffer)) = newest.take()
@@ -762,12 +826,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let end = loop {
         match next_control(&control_rx, (!started).then_some(deadline)) {
             Some(Control::Read(end)) => break end,
-            Some(Control::Started) => {
-                started = true;
-                if request.verbose {
-                    *shared.hwaccel.lock().unwrap_or_else(|e| e.into_inner()) = stderr.hwaccel();
-                }
-            }
+            Some(Control::Started) => started = true,
             Some(_) => continue,
             None if !started && Instant::now() >= deadline && !cancelled() => return fail(timed_out()),
             None => return,
@@ -1114,7 +1173,6 @@ impl Playback {
                 probe: self.probe.clone(),
                 start: self.start,
                 area: wanted.area,
-                verbose: self.stats.is_some(),
                 tail: self.tail.is_some(),
             };
             let decoder = spawn(request, self.wake.clone());
@@ -1268,7 +1326,6 @@ impl Playback {
     }
 
     pub(crate) fn record_upload(&mut self, took: Duration, now: Instant) {
-        let hwaccel = self.decoder.borrow().as_ref().and_then(|d| d.shared.hwaccel.lock().ok()?.clone());
         let Some(stats) = &mut self.stats else { return };
         stats.uploads += 1;
         stats.upload_total += took;
@@ -1277,7 +1334,7 @@ impl Playback {
             && now.duration_since(since) >= Duration::from_secs(2)
         {
             tracing::info!(
-                "video {}: presented {} skipped {} repeated {} starved {} upload avg {:?} max {:?} hwaccel {} over {:?}",
+                "video {}: presented {} skipped {} repeated {} starved {} upload avg {:?} max {:?} over {:?}",
                 self.key,
                 stats.presented,
                 stats.skipped,
@@ -1285,7 +1342,6 @@ impl Playback {
                 stats.starved,
                 stats.upload_total / stats.uploads.max(1) as u32,
                 stats.upload_max,
-                hwaccel.as_deref().unwrap_or("none"),
                 now.duration_since(since),
             );
             *stats = Stats { since: Some(now), ..Stats::default() };
@@ -1544,7 +1600,7 @@ pub mod checks {
 
     pub fn decoding_reads_only_local_files() {
         let p = probe(CLIP);
-        let args: Vec<String> = ffmpeg_args(Path::new("/v/a b.mp4"), &p, 1.5, (640, 360), 60.0, false)
+        let args: Vec<String> = ffmpeg_args(Path::new("/v/a b.mp4"), &p, 1.5, (640, 360), 60.0)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
@@ -1554,7 +1610,7 @@ pub mod checks {
         assert_eq!(args[at("-i") + 1], "file:/v/a b.mp4");
         assert_eq!(args[at("-ss") + 1], "1.500000");
         assert!(at("-xerror") < at("-i"), "a damaged file fails rather than ends");
-        let from_start: Vec<_> = ffmpeg_args(Path::new("/v/a.h264"), &p, 0.0, (64, 36), 60.0, false)
+        let from_start: Vec<_> = ffmpeg_args(Path::new("/v/a.h264"), &p, 0.0, (64, 36), 60.0)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
@@ -1563,6 +1619,8 @@ pub mod checks {
         let probe_args: Vec<_> = ffprobe_args(Path::new("/v/x.mp4")).into_iter().map(|a| a.into_string().unwrap()).collect();
         assert_eq!(probe_args.last().unwrap(), "file:/v/x.mp4");
         assert!(probe_args.windows(2).any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(probe_args.windows(2).any(|w| w[0] == "-show_entries" && w[1] == PROBE_ENTRIES), "only what playback reads");
+        assert!(args.windows(2).any(|w| w == ["-v", "error"]));
     }
 
     pub fn paths_are_resolved_lexically() {
@@ -1977,7 +2035,7 @@ pub mod checks {
             startup: STARTUP,
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
         let decoder = spawn_waiting(&tools, request, wake);
         wait_for("a frame", || match decoder.frames.try_recv() {
             Ok(Message::Frame(_)) => true,
@@ -2007,7 +2065,7 @@ pub mod checks {
             startup: STARTUP,
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
         let decoder = spawn_waiting(&tools, request, wake);
         let shared = decoder.shared.clone();
         wait_for("ffprobe's pid", || std::fs::read_to_string(&pids).is_ok_and(|s| s.ends_with('\n')));
@@ -2026,7 +2084,7 @@ pub mod checks {
         let run = |ffmpeg: OsString| {
             let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
             let (wake, woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), verbose: false, tail: false };
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), tail: false };
             let decoder = spawn_waiting(&tools, request, wake);
             let mut frames = 0;
             loop {
@@ -2082,7 +2140,6 @@ pub mod checks {
                 probe: (!probing).then(|| probe(CLIP)),
                 start: 0.0,
                 area: (64, 36),
-                verbose: false,
                 tail: false,
             };
             let decoder = spawn_waiting(&tools, request, wake);
@@ -2127,13 +2184,27 @@ pub mod checks {
             .status()
             .unwrap();
         assert!(extracted.success());
+        // Metadata far larger than what playback reads.
+        let meta = dir.path().join("meta.txt");
+        std::fs::write(&meta, format!(";FFMETADATA1\ncomment={}\n", "x".repeat(1_100_000))).unwrap();
+        let tagged = dir.path().join("tagged.mkv");
+        let made = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(&clip)
+            .arg("-i")
+            .arg(&meta)
+            .args(["-map_metadata", "1", "-c", "copy"])
+            .arg(&tagged)
+            .status()
+            .unwrap();
+        assert!(made.success());
         let bytes = std::fs::read(&clip).unwrap();
         let partial = dir.path().join("partial.mp4");
         std::fs::write(&partial, &bytes[..bytes.len() * 2 / 3]).unwrap();
 
         let run = |path: &Path| {
             let (wake, _woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (64, 48), verbose: false, tail: false };
+            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (64, 48), tail: false };
             let decoder = spawn_waiting(&Tools::default(), request, wake);
             let mut frames = 0;
             loop {
@@ -2148,6 +2219,8 @@ pub mod checks {
         assert!(error.is_some(), "a truncated MP4 ended cleanly after {frames} frames");
         let (frames, error) = run(&raw);
         assert!(error.is_none() && frames > 0, "raw H.264: {frames} frames, {error:?}");
+        let (frames, error) = run(&tagged);
+        assert!(error.is_none() && frames > 0, "1 MB of tags: {frames} frames, {error:?}");
         // ffprobe refuses what is not a video file: no check of our own.
         assert!(run(&dir.path().join("missing.mp4")).1.is_some_and(|e| e.contains("No such file")));
         assert!(run(dir.path()).1.is_some(), "a directory");
@@ -2162,7 +2235,7 @@ pub mod checks {
         let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero", frame_bytes * (QUEUE_FRAMES * 4)));
         let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
         let (wake, woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 1.0, area: (64, 36), verbose: false, tail: true };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 1.0, area: (64, 36), tail: true };
         let decoder = spawn_waiting(&tools, request, wake);
         // No one drains until the end has come.
         wait_for("the wake", || woken.try_recv().is_ok());
@@ -2238,7 +2311,6 @@ pub mod checks {
                 probe: (!probing).then(|| probe(CLIP)),
                 start: 0.0,
                 area: (64, 36),
-                verbose: false,
                 tail: false,
             };
             let started = Instant::now();
@@ -2260,7 +2332,7 @@ pub mod checks {
         let ffprobe = script(dir.path(), "ffprobe", "echo 'not a video' >&2\n(sleep 3 >/dev/null) &\nexit 1");
         let tools = Tools { ffprobe, ffmpeg: "unused".into(), startup: STARTUP };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
         let started = Instant::now();
         let decoder = spawn_waiting(&tools, request, wake);
         let message = decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message");
@@ -2286,7 +2358,7 @@ pub mod checks {
         let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero", 64 * 36 * 4));
         let tools = Tools { ffprobe, ffmpeg, startup: STARTUP };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
         let started = Instant::now();
         let decoder = spawn_waiting(&tools, request, wake);
         let message = decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message");
@@ -2310,11 +2382,14 @@ pub mod checks {
         let ffprobe = script(dir.path(), "ffprobe", &format!("echo $$ >> {}\nexec sleep 30", pids.display()));
         let tools = Tools { ffprobe, ffmpeg: "unused".into(), startup: STARTUP };
         let mut released = Vec::new();
-        for _ in 0..8 {
+        for started in 1..=8 {
             let (wake, _woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
             let decoder = spawn_waiting(&tools, request, wake);
-            std::thread::sleep(Duration::from_millis(50));
+            // Cancel only once this child has said who it is.
+            wait_for("the child's pid", || {
+                std::fs::read_to_string(&pids).is_ok_and(|s| s.lines().count() == started && s.ends_with('\n'))
+            });
             released.push(decoder.shared.clone());
         }
         for shared in &released {
@@ -2340,5 +2415,60 @@ pub mod checks {
         assert!(!gone(Ok(None)));
         assert!(!gone(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))), "retried");
         assert!(gone(Err(std::io::Error::from_raw_os_error(libc::ECHILD))), "nothing left to reap");
+    }
+
+    /// A child's diagnostics stay bounded: one that writes on and on is
+    /// stopped at the limit and fails. The last line is read where it was
+    /// written, whatever was read before.
+    #[cfg(target_os = "linux")]
+    pub fn output_files_are_bounded_and_read_in_place() {
+        let capture = Capture::new().unwrap();
+        let status = limit_output(&mut Command::new("sh"))
+            .args(["-c", "exec head -c 8388608 /dev/zero >&2"])
+            .stdout(Stdio::null())
+            .stderr(capture.stdio())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "stopped at the limit");
+        assert!(capture.len() <= MAX_OUTPUT_BYTES, "{}", capture.len());
+        assert!(capture.all(MAX_OUTPUT_BYTES - 1).is_err(), "refused, not cut short");
+
+        let capture = Capture::new().unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "head -c 100000 /dev/zero | tr '\\0' x >&2; echo >&2; read _; echo actual-final-error >&2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(capture.stdio())
+            .spawn()
+            .unwrap();
+        wait_for("the diagnostics", || capture.len() >= 100001);
+        // Reading while the child still writes must not move where it writes.
+        let _ = capture.last_error(String::new());
+        let _ = capture.all(MAX_OUTPUT_BYTES);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(capture.last_error(String::new()), "actual-final-error");
+    }
+
+    /// Something ffmpeg started keeps the frame pipe open after ffmpeg is
+    /// gone: the reader stops with its supervisor anyway.
+    #[cfg(target_os = "linux")]
+    pub fn the_frame_reader_stops_with_its_supervisor() {
+        let dir = TempDir::new();
+        let ffmpeg = script(dir.path(), "ffmpeg", "(sleep 5) &\nexec sleep 30");
+        let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
+        let (wake, _woken) = async_channel::bounded(1);
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), tail: false };
+        let decoder = spawn_waiting(&tools, request, wake);
+        std::thread::sleep(Duration::from_millis(100));
+        // Cancel, keeping the receiver: it disconnects once the reader is gone.
+        decoder.control.send(Control::Cancel).unwrap();
+        wait_for("the slot to be released", || decoder.shared.released.load(Ordering::Acquire));
+        let started = Instant::now();
+        assert!(
+            matches!(decoder.frames.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected)),
+            "the reader still holds the queue"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
 }

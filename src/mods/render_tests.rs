@@ -1760,6 +1760,10 @@ video_checks!(
     a_probe_does_not_wait_for_its_output_to_close,
     #[cfg(target_os = "linux")]
     one_reaper_reaps_every_cancelled_child,
+    #[cfg(target_os = "linux")]
+    output_files_are_bounded_and_read_in_place,
+    #[cfg(target_os = "linux")]
+    the_frame_reader_stops_with_its_supervisor,
     #[cfg(unix)]
     the_reaper_drops_a_child_only_once_it_is_gone,
     #[cfg(target_os = "linux")]
