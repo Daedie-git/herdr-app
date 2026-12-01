@@ -318,7 +318,6 @@ impl Drop for Decoder {
 
 enum Control {
     Cancel,
-    Probed(std::io::Result<Vec<u8>>),
     /// The decoder's first frame has been read: the file is open.
     Started,
     Read(ReadEnd),
@@ -526,15 +525,16 @@ fn reap(children: mpsc::Receiver<Child>) {
     }
 }
 
-/// Where a child's stderr goes: an anonymous file, never a pipe, so nothing
-/// waits on it, whatever keeps it open. Read after the child has gone.
-struct Stderr(std::fs::File);
+/// Where a child's stderr (and ffprobe's stdout) goes: an anonymous file,
+/// never a pipe, so nothing waits on it, whatever keeps it open. Read after
+/// the child has gone.
+struct Capture(std::fs::File);
 
-impl Stderr {
-    fn new() -> std::io::Result<Stderr> {
+impl Capture {
+    fn new() -> std::io::Result<Capture> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "gpui-shell-video-stderr-{}-{}",
+            "gpui-shell-video-output-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -548,7 +548,7 @@ impl Stderr {
         let file = options.open(&path)?;
         #[cfg(not(windows))]
         let _ = std::fs::remove_file(&path);
-        Ok(Stderr(file))
+        Ok(Capture(file))
     }
 
     fn stdio(&self) -> Stdio {
@@ -571,13 +571,19 @@ impl Stderr {
         self.tail().lines().rev().find(|line| !line.trim().is_empty()).map_or(fallback, str::to_owned)
     }
 
-    /// The hardware decoder ffmpeg names at `-v verbose`, near the start.
-    fn hwaccel(&self) -> Option<String> {
+    /// At most the first `limit` bytes the child wrote.
+    fn head(&self, limit: u64) -> std::io::Result<Vec<u8>> {
         use std::io::{Seek, SeekFrom};
         let mut file = &self.0;
-        let _ = file.seek(SeekFrom::Start(0));
+        file.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
-        let _ = file.take(64 * 1024).read_to_end(&mut bytes);
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// The hardware decoder ffmpeg names at `-v verbose`, near the start.
+    fn hwaccel(&self) -> Option<String> {
+        let bytes = self.head(64 * 1024).ok()?;
         let text = String::from_utf8_lossy(&bytes);
         let at = text.find("Using auto hwaccel type ")?;
         Some(text[at + 24..].split_whitespace().next().unwrap_or("").to_owned())
@@ -631,34 +637,19 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let probe = match request.probe {
         Some(probe) => probe,
         None => {
-            let stderr = match Stderr::new() {
-                Ok(stderr) => stderr,
-                Err(error) => return fail(format!("cannot run ffprobe: {error}")),
+            let (stdout, stderr) = match (Capture::new(), Capture::new()) {
+                (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+                (Err(error), _) | (_, Err(error)) => return fail(format!("cannot run ffprobe: {error}")),
             };
             let child = Command::new(&tools.ffprobe)
                 .args(ffprobe_args(&request.path))
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
+                .stdout(stdout.stdio())
                 .stderr(stderr.stdio())
                 .spawn();
             let mut child = match child {
                 Ok(child) => Reaped(Some(child), leftover),
                 Err(error) => return fail(format!("cannot run ffprobe: {error}")),
-            };
-            let mut stdout = child.stdout.take().expect("piped");
-            let to_supervisor = control.clone();
-            let _ = std::thread::Builder::new().name("video-probe".into()).spawn(move || {
-                let mut out = Vec::new();
-                let result = stdout.read_to_end(&mut out).map(|_| out);
-                let _ = to_supervisor.send(Control::Probed(result));
-            });
-            let output = loop {
-                match next_control(&control_rx, Some(deadline)) {
-                    Some(Control::Probed(output)) => break output,
-                    Some(_) => continue,
-                    None if Instant::now() >= deadline && !cancelled() => return fail(timed_out()),
-                    None => return,
-                }
             };
             let Some(status) = exit_or_cancel(&mut *child, &control_rx, Some(deadline)) else {
                 if Instant::now() >= deadline && !cancelled() {
@@ -666,12 +657,13 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 }
                 return;
             };
-            let probe = output
-                .map_err(|error| error.to_string())
-                .and_then(|out| match status {
-                    Ok(status) if status.success() => parse_probe(&out),
-                    _ => Err(stderr.last_error("ffprobe failed".into())),
-                });
+            // The JSON for one file is far smaller than this.
+            let probe = match status {
+                Ok(status) if status.success() => {
+                    stdout.head(1024 * 1024).map_err(|error| error.to_string()).and_then(|out| parse_probe(&out))
+                }
+                _ => Err(stderr.last_error("ffprobe failed".into())),
+            };
             match probe {
                 Ok(probe) => probe,
                 Err(error) => return fail(error),
@@ -684,7 +676,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let fps = probe.rate();
     // A run's own deadline: probing has had its share.
     let deadline = Instant::now() + tools.startup;
-    let stderr = match Stderr::new() {
+    let stderr = match Capture::new() {
         Ok(stderr) => stderr,
         Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
     };
@@ -2281,6 +2273,30 @@ pub mod checks {
             .unwrap()
             .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
             .filter(|name| name.trim() == "video-stderr")
+            .count();
+        assert_eq!(readers, 0);
+    }
+
+    /// ffprobe's answer is read once it exits, even while something it
+    /// started keeps its output open: no thread reads a pipe.
+    #[cfg(target_os = "linux")]
+    pub fn a_probe_does_not_wait_for_its_output_to_close() {
+        let dir = TempDir::new();
+        let ffprobe = script(dir.path(), "ffprobe", &format!("echo '{}'\n(sleep 3) &\nexit 0", CLIP.replace('\n', " ")));
+        let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero", 64 * 36 * 4));
+        let tools = Tools { ffprobe, ffmpeg, startup: STARTUP };
+        let (wake, _woken) = async_channel::bounded(1);
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), verbose: false, tail: false };
+        let started = Instant::now();
+        let decoder = spawn_waiting(&tools, request, wake);
+        let message = decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message");
+        assert!(matches!(message, Message::Frame(_)), "probed and decoded");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(decoder.shared.probe.lock().unwrap().as_ref().map(|p| p.width), Some(1280));
+        let readers = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim() == "video-probe")
             .count();
         assert_eq!(readers, 0);
     }
