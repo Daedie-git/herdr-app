@@ -1751,6 +1751,13 @@ video_checks!(
     a_prefetched_loop_shows_its_first_frame_on_time,
     a_prefetched_loop_is_dropped_when_it_will_not_play,
     without_a_duration_the_loop_starts_at_the_end,
+    an_underestimated_end_drops_the_prefetch,
+    a_gpu_failure_is_remembered_for_the_file,
+    the_gpu_chain_resizes_on_the_gpu,
+    #[cfg(target_os = "linux")]
+    a_failed_gpu_attempt_falls_back_unseen,
+    #[cfg(unix)]
+    real_files_play_through_the_gpu_chain,
     a_failed_prefetch_opens_the_loop_again,
     a_stalled_run_holds_no_prefetch,
     a_prefetch_uses_the_running_decoders_size,

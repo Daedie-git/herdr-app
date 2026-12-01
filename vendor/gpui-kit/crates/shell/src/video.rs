@@ -140,6 +140,9 @@ pub(crate) struct Probe {
     sar: (u32, u32),
     /// Whether the picture is turned a quarter (90 or 270 degrees).
     quarter_turn: bool,
+    /// Whether it is turned at all: ffmpeg does not turn frames decoded on
+    /// the GPU, so such a video is decoded the ordinary way.
+    rotated: bool,
     fps: Option<f64>,
     duration: Option<f64>,
 }
@@ -184,6 +187,7 @@ pub(crate) fn parse_probe(json: &[u8]) -> Result<Probe, String> {
         .or_else(|| stream["tags"]["rotate"].as_str()?.trim().parse().ok())
         .unwrap_or(0.0);
     let quarter_turn = (rotation.round() as i64).rem_euclid(180) == 90;
+    let rotated = (rotation.round() as i64).rem_euclid(360) != 0;
     let fps = rational(stream.get("avg_frame_rate"), '/').map(|(n, d)| n / d).filter(|fps| *fps >= 1.0);
     let duration = seconds(stream.get("duration")).or_else(|| seconds(value["format"].get("duration")));
     Ok(Probe {
@@ -192,6 +196,7 @@ pub(crate) fn parse_probe(json: &[u8]) -> Result<Probe, String> {
         height,
         sar,
         quarter_turn,
+        rotated,
         fps,
         duration,
     })
@@ -245,7 +250,24 @@ fn ffprobe_args(path: &Path) -> Vec<OsString> {
     args
 }
 
-fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f64) -> Vec<OsString> {
+/// The GPU resize to `size`: halving first while the picture is at least
+/// twice as large, since one large step on the GPU aliases fine detail.
+fn gpu_scale(probe: &Probe, size: (u32, u32)) -> String {
+    let (mut w, mut h) = (probe.width, probe.height);
+    let mut steps = Vec::new();
+    while w / 2 >= size.0 && h / 2 >= size.1 && (w / 2, h / 2) != size {
+        (w, h) = ((w / 2) & !1, (h / 2) & !1);
+        steps.push(format!("scale_cuda={w}:{h}:format=nv12"));
+    }
+    steps.push(format!("scale_cuda={}:{}:format=nv12", size.0, size.1));
+    steps.join(",")
+}
+
+/// With `gpu`, ffmpeg decodes with NVDEC and resizes on the GPU (one thread
+/// each: cheaper at these sizes, and fewer GPU surfaces); only the conversion
+/// to BGRA is left to the CPU. Otherwise it decodes with any hardware decoder
+/// and resizes on the CPU.
+fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f64, gpu: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut push = |s: &str| args.push(s.into());
     push("-nostdin");
@@ -255,8 +277,14 @@ fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f6
     push("file");
     // A decode error fails the run: a damaged file must not look like its end.
     push("-xerror");
-    push("-hwaccel");
-    push("auto");
+    if gpu {
+        for arg in ["-threads", "1", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"] {
+            push(arg);
+        }
+    } else {
+        push("-hwaccel");
+        push("auto");
+    }
     // Seeking to 0 is not starting: some streams (raw H.264) give no frames.
     if start > 0.0 {
         push("-ss");
@@ -269,7 +297,15 @@ fn ffmpeg_args(path: &Path, probe: &Probe, start: f64, size: (u32, u32), fps: f6
     push(&format!("0:{}", probe.index));
     push("-an");
     push("-vf");
-    push(&format!("scale={}:{}:flags=bilinear,setsar=1,format=bgra", size.0, size.1));
+    if gpu {
+        // NV12 on the GPU (10-bit sources become 8-bit there), then only a
+        // conversion on the CPU.
+        push(&format!("{},hwdownload,format=nv12,scale=flags=fast_bilinear,setsar=1,format=bgra", gpu_scale(probe, size)));
+        push("-filter_threads");
+        push("1");
+    } else {
+        push(&format!("scale={}:{}:flags=bilinear,setsar=1,format=bgra", size.0, size.1));
+    }
     push("-fps_mode");
     push("cfr");
     push("-r");
@@ -303,6 +339,8 @@ pub(crate) struct VideoFrame {
 #[derive(Default)]
 pub(crate) struct DecoderShared {
     probe: Mutex<Option<Probe>>,
+    /// The GPU attempt failed for this file: its later runs skip it.
+    gpu_failed: AtomicBool,
     /// Set once the supervisor is done and its decoder slot is free; its
     /// children are killed by then, and reaped whenever they exit.
     released: AtomicBool,
@@ -326,9 +364,10 @@ impl Drop for Decoder {
 
 enum Control {
     Cancel,
-    /// The decoder's first frame has been read: the file is open.
-    Started,
-    Read(ReadEnd),
+    /// The decoder's first frame has been read: the file is open. Tagged
+    /// with the attempt, like `Read`: a failed attempt's reader may still talk.
+    Started(u8),
+    Read(u8, ReadEnd),
 }
 
 #[derive(Debug, PartialEq)]
@@ -347,6 +386,8 @@ pub(crate) struct DecodeRequest {
     start: f64,
     /// The drawn box, in device pixels.
     area: (u32, u32),
+    /// Try decoding and resizing on the GPU first.
+    gpu: bool,
     /// Send only the last frame, just before the end: a seek past the end
     /// looking for the last picture. Nothing waits on a full queue meanwhile.
     tail: bool,
@@ -477,6 +518,10 @@ impl Drop for Reaped<'_> {
     }
 }
 
+/// Set when decoding on the GPU failed for a reason that names CUDA: this
+/// process does not try it again.
+static CUDA_OFF: AtomicBool = AtomicBool::new(false);
+
 static REAPER: Mutex<Option<mpsc::Sender<Child>>> = Mutex::new(None);
 
 /// Hands a killed child to the one reaper thread, started on first use. The
@@ -587,11 +632,16 @@ impl Capture {
         self.0.metadata().map_or(0, |metadata| metadata.len())
     }
 
-    /// The last line a child wrote (from its last 8 KiB), or `fallback`.
-    fn last_error(&self, fallback: String) -> String {
+    /// The last 8 KiB a child wrote.
+    fn tail_text(&self) -> String {
         let length = self.len();
         let tail = self.read_at(length.saturating_sub(8192), length.min(8192)).unwrap_or_default();
-        String::from_utf8_lossy(&tail).lines().rev().find(|line| !line.trim().is_empty()).map_or(fallback, str::to_owned)
+        String::from_utf8_lossy(&tail).into_owned()
+    }
+
+    /// The last line a child wrote (from its last 8 KiB), or `fallback`.
+    fn last_error(&self, fallback: String) -> String {
+        self.tail_text().lines().rev().find(|line| !line.trim().is_empty()).map_or(fallback, str::to_owned)
     }
 
     /// Everything the child wrote, or an error above `limit` bytes.
@@ -703,7 +753,6 @@ fn readable(pipe: &impl std::os::fd::AsRawFd, stop: &AtomicBool, exited: &Atomic
 
 fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let Job { tools, request, frames, control, control_rx, shared, wake } = job;
-    let stop = Stop(Arc::new(AtomicBool::new(false)));
     let fail = |message: String| {
         let _ = frames.try_send(Message::Failed(message));
         let _ = wake.try_send(());
@@ -750,151 +799,187 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
 
     let Some(size) = probe.output_size(request.area) else { return };
     let fps = probe.rate();
-    // A run's own deadline: probing has had its share.
-    let deadline = Instant::now() + tools.startup;
-    let stderr = match Capture::new() {
-        Ok(stderr) => stderr,
-        Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
-    };
-    let child = limit_output(&mut Command::new(&tools.ffmpeg))
-        .args(ffmpeg_args(&request.path, &probe, request.start, size, fps))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(stderr.stdio())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => Reaped(Some(child), leftover),
-        Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
-    };
-    let mut stdout = child.stdout.take().expect("piped");
-    let reader_frames = frames.clone();
-    let reader_wake = wake.clone();
-    let start = request.start;
-    let tail_only = request.tail;
-    let to_supervisor = control.clone();
-    let reader_stop = stop.0.clone();
-    let exited = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    let reader_exited = exited.clone();
-    let _ = std::thread::Builder::new().name("video-reader".into()).spawn(move || {
-        let length = size.0 as usize * size.1 as usize * 4;
-        let mut index = 0u64;
-        let mut newest: Option<(u64, Vec<u8>)> = None;
-        let send = |index: u64, buffer: Vec<u8>| -> Result<(), ()> {
-            let image = image::RgbaImage::from_raw(size.0, size.1, buffer).ok_or(())?;
-            let frame = VideoFrame {
-                pts: start + index as f64 / fps,
-                image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])),
-            };
-            reader_frames.send(Message::Frame(frame)).map_err(|_| ())?;
-            let _ = reader_wake.try_send(());
-            Ok(())
+    // GPU decoding first, where it may work; once more the ordinary way if it
+    // fails before its first frame.
+    let gpu_first = request.gpu && !probe.rotated && !CUDA_OFF.load(Ordering::Relaxed);
+    for (attempt, gpu) in [(0u8, true), (1u8, false)] {
+        if gpu && !gpu_first {
+            continue;
+        }
+        let retry = gpu;
+        // Each attempt has the whole startup deadline.
+        let deadline = Instant::now() + tools.startup;
+        let stderr = match Capture::new() {
+            Ok(stderr) => stderr,
+            Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
         };
-        let end = loop {
-            if index == 1 {
-                let _ = to_supervisor.send(Control::Started);
-            }
-            let mut buffer = vec![0u8; length];
-            let mut filled = 0;
-            while filled < length {
-                #[cfg(unix)]
-                if !readable(&stdout, &reader_stop, &reader_exited) {
-                    break;
-                }
-                match stdout.read(&mut buffer[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-            if reader_stop.load(Ordering::Acquire) {
-                break ReadEnd::Dropped;
-            }
-            if filled == 0 {
-                if let Some((index, buffer)) = newest.take()
-                    && send(index, buffer).is_err()
-                {
-                    break ReadEnd::Dropped;
-                }
-                break ReadEnd::Clean;
-            }
-            if filled < length {
-                break ReadEnd::Short;
-            }
-            if tail_only {
-                newest = Some((index, buffer));
-            } else if index == 0 {
-                // The first frame wakes the view: it may be paused or starting.
-                if send(index, buffer).is_err() {
-                    break ReadEnd::Dropped;
-                }
-            } else {
-                let Some(image) = image::RgbaImage::from_raw(size.0, size.1, buffer) else {
-                    break ReadEnd::Short;
-                };
+        let child = limit_output(&mut Command::new(&tools.ffmpeg))
+            .args(ffmpeg_args(&request.path, &probe, request.start, size, fps, gpu))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(stderr.stdio())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => Reaped(Some(child), leftover),
+            Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
+        };
+        // Stops this attempt's reader when the attempt is given up, or when the
+        // supervisor leaves.
+        let stop = Stop(Arc::new(AtomicBool::new(false)));
+        let mut stdout = child.stdout.take().expect("piped");
+        let reader_frames = frames.clone();
+        let reader_wake = wake.clone();
+        let start = request.start;
+        let tail_only = request.tail;
+        let to_supervisor = control.clone();
+        let reader_stop = stop.0.clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let reader_exited = exited.clone();
+        let _ = std::thread::Builder::new().name("video-reader".into()).spawn(move || {
+            let length = size.0 as usize * size.1 as usize * 4;
+            let mut index = 0u64;
+            let mut newest: Option<(u64, Vec<u8>)> = None;
+            let send = |index: u64, buffer: Vec<u8>| -> Result<(), ()> {
+                let image = image::RgbaImage::from_raw(size.0, size.1, buffer).ok_or(())?;
                 let frame = VideoFrame {
                     pts: start + index as f64 / fps,
                     image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])),
                 };
-                if reader_frames.send(Message::Frame(frame)).is_err() {
+                reader_frames.send(Message::Frame(frame)).map_err(|_| ())?;
+                let _ = reader_wake.try_send(());
+                Ok(())
+            };
+            let end = loop {
+                if index == 1 {
+                    let _ = to_supervisor.send(Control::Started(attempt));
+                }
+                let mut buffer = vec![0u8; length];
+                let mut filled = 0;
+                while filled < length {
+                    #[cfg(unix)]
+                    if !readable(&stdout, &reader_stop, &reader_exited) {
+                        break;
+                    }
+                    match stdout.read(&mut buffer[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                if reader_stop.load(Ordering::Acquire) {
                     break ReadEnd::Dropped;
                 }
-            }
-            index += 1;
-        };
-        let _ = to_supervisor.send(Control::Read(end));
-    });
-    let mut started = false;
-    let end = loop {
-        let next = if started {
-            // Once ffmpeg exits, the reader takes what is buffered and stops.
-            match control_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Control::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => None,
-                Ok(message) => Some(message),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        exited.store(true, Ordering::Release);
+                if filled == 0 {
+                    if let Some((index, buffer)) = newest.take()
+                        && send(index, buffer).is_err()
+                    {
+                        break ReadEnd::Dropped;
                     }
+                    break ReadEnd::Clean;
+                }
+                if filled < length {
+                    break ReadEnd::Short;
+                }
+                if tail_only {
+                    newest = Some((index, buffer));
+                } else if index == 0 {
+                    // The first frame wakes the view: it may be paused or starting.
+                    if send(index, buffer).is_err() {
+                        break ReadEnd::Dropped;
+                    }
+                } else {
+                    let Some(image) = image::RgbaImage::from_raw(size.0, size.1, buffer) else {
+                        break ReadEnd::Short;
+                    };
+                    let frame = VideoFrame {
+                        pts: start + index as f64 / fps,
+                        image: Arc::new(RenderImage::new(smallvec![image::Frame::new(image)])),
+                    };
+                    if reader_frames.send(Message::Frame(frame)).is_err() {
+                        break ReadEnd::Dropped;
+                    }
+                }
+                index += 1;
+            };
+            let _ = to_supervisor.send(Control::Read(attempt, end));
+        });
+        // The GPU attempt failed or hung before its first frame: no frame of it
+        // was sent, so the ordinary attempt takes over unseen. A failure that
+        // names CUDA (no driver, no device, no memory) turns it off for good.
+        let give_up_gpu = |stderr: &Capture| {
+            if stderr.tail_text().to_ascii_lowercase().contains("cuda") {
+                CUDA_OFF.store(true, Ordering::Relaxed);
+            }
+            shared.gpu_failed.store(true, Ordering::Relaxed);
+        };
+        let mut started = false;
+        let end = loop {
+            let next = if started {
+                // Once ffmpeg exits, the reader takes what is buffered and stops.
+                match control_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Control::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    Ok(message) => Some(message),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            exited.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                next_control(&control_rx, Some(deadline))
+            };
+            match next {
+                Some(Control::Read(from, end)) if from == attempt => break Some(end),
+                Some(Control::Started(from)) if from == attempt => started = true,
+                Some(_) => continue,
+                None if !started && Instant::now() >= deadline && !cancelled() => break None,
+                None => return,
+            }
+        };
+        // Output closed before a frame: the file has still not opened.
+        let status = match end {
+            Some(_) => exit_or_cancel(&mut *child, &control_rx, (!started).then_some(deadline)),
+            None => None,
+        };
+        let Some(status) = status else {
+            if !started && Instant::now() >= deadline && !cancelled() {
+                if retry {
+                    give_up_gpu(&stderr);
                     continue;
                 }
+                fail(timed_out());
             }
-        } else {
-            next_control(&control_rx, Some(deadline))
+            return;
         };
-        match next {
-            Some(Control::Read(end)) => break end,
-            Some(Control::Started) => started = true,
-            Some(_) => continue,
-            None if !started && Instant::now() >= deadline && !cancelled() => return fail(timed_out()),
-            None => return,
+        let end = end.expect("read before the exit");
+        let ok = matches!((&end, &status), (ReadEnd::Clean, Ok(status)) if status.success());
+        if retry && !started && !ok && end != ReadEnd::Dropped {
+            give_up_gpu(&stderr);
+            continue;
         }
-    };
-    // Output closed before a frame: the file has still not opened.
-    let Some(status) = exit_or_cancel(&mut *child, &control_rx, (!started).then_some(deadline)) else {
-        if !started && Instant::now() >= deadline && !cancelled() {
-            fail(timed_out());
+        match (end, status) {
+            (ReadEnd::Dropped, _) => {}
+            (ReadEnd::Clean, Ok(status)) if status.success() => {
+                if frames.send(Message::End).is_ok() {
+                    let _ = wake.try_send(());
+                }
+            }
+            (end, status) => {
+                let fallback = match (end, status) {
+                    (ReadEnd::Short, _) => "the video ended inside a frame".to_owned(),
+                    (_, Ok(status)) => format!("ffmpeg failed ({status})"),
+                    (_, Err(error)) => format!("ffmpeg failed: {error}"),
+                };
+                let message = stderr.last_error(fallback);
+                if frames.send(Message::Failed(message)).is_ok() {
+                    let _ = wake.try_send(());
+                }
+            }
         }
         return;
-    };
-    match (end, status) {
-        (ReadEnd::Dropped, _) => {}
-        (ReadEnd::Clean, Ok(status)) if status.success() => {
-            if frames.send(Message::End).is_ok() {
-                let _ = wake.try_send(());
-            }
-        }
-        (end, status) => {
-            let fallback = match (end, status) {
-                (ReadEnd::Short, _) => "the video ended inside a frame".to_owned(),
-                (_, Ok(status)) => format!("ffmpeg failed ({status})"),
-                (_, Err(error)) => format!("ffmpeg failed: {error}"),
-            };
-            let message = stderr.last_error(fallback);
-            if frames.send(Message::Failed(message)).is_ok() {
-                let _ = wake.try_send(());
-            }
-        }
     }
 }
 
@@ -981,6 +1066,10 @@ pub(crate) struct Playback {
     /// Where the video ended last time: the file's duration may run past its
     /// picture (longer audio).
     end_seen: Option<f64>,
+    /// Shown frames went past the expected end: this run does not prefetch.
+    end_overrun: bool,
+    /// Decoding this file on the GPU failed: its runs go the ordinary way.
+    cpu_only: bool,
     /// Where the next decoder run starts.
     start: f64,
     /// The box the running decoder was sized for.
@@ -1033,6 +1122,8 @@ impl Playback {
             next_area: (0, 0),
             promoted: false,
             end_seen: None,
+            end_overrun: false,
+            cpu_only: false,
             start: 0.0,
             decoder_area: (0, 0),
             pending: None,
@@ -1068,6 +1159,11 @@ impl Playback {
         self.probe.as_ref().map_or(UNKNOWN_FPS, Probe::rate)
     }
 
+    /// Whether to try the GPU first. Not on macOS: its ffmpeg has no CUDA.
+    fn gpu(&self) -> bool {
+        cfg!(not(target_os = "macos")) && !self.cpu_only && !CUDA_OFF.load(Ordering::Relaxed)
+    }
+
     /// The picture's display aspect ratio, once known.
     pub(crate) fn display(&self) -> Option<(f64, f64)> {
         self.probe.as_ref().map(Probe::display)
@@ -1098,6 +1194,7 @@ impl Playback {
     /// Starts over at `at`, keeping the frame on screen.
     fn restart(&mut self, at: f64) {
         self.stop_decoder();
+        self.end_overrun = false;
         self.anchor = None;
         self.loop_at = None;
         self.tail = None;
@@ -1230,6 +1327,16 @@ impl Playback {
         if stalled && self.loop_at.is_none() {
             self.next.replace(None);
         }
+        // The expected end is wrong when frames go on past it: this run stops
+        // prefetching, and its real end sets the next loop's.
+        let expected_end = self.end_seen.or(self.probe.as_ref().and_then(|p| p.duration));
+        if !self.end_overrun
+            && self.loop_at.is_none()
+            && expected_end.is_some_and(|end| self.position() > end + PREFETCH.as_secs_f64())
+        {
+            self.end_overrun = true;
+            self.next.replace(None);
+        }
         if self.state == State::Playing
             && wanted.looping
             && showing
@@ -1238,7 +1345,8 @@ impl Playback {
             && self.tail.is_none()
             && self.decoder.borrow().is_some()
             && self.next.borrow().is_none()
-            && let (Some(end), Ok(path)) = (self.end_seen.or(self.probe.as_ref().and_then(|p| p.duration)), &self.source)
+            && !self.end_overrun
+            && let (Some(end), Ok(path)) = (expected_end, &self.source)
             && end - self.position() < PREFETCH.as_secs_f64()
         {
             // The running decoder's size: a passing resize is not settled.
@@ -1247,6 +1355,7 @@ impl Playback {
                 probe: self.probe.clone(),
                 start: 0.0,
                 area: self.decoder_area,
+                gpu: self.gpu(),
                 tail: false,
             };
             let next = spawn(request, self.wake.clone());
@@ -1263,6 +1372,7 @@ impl Playback {
                 probe: self.probe.clone(),
                 start: self.start,
                 area: wanted.area,
+                gpu: self.gpu(),
                 tail: self.tail.is_some(),
             };
             let decoder = spawn(request, self.wake.clone());
@@ -1322,10 +1432,11 @@ impl Playback {
                     let received = self.decoder.borrow().as_ref().and_then(Decoder::try_recv);
                     match received {
                         Some(message) => {
-                            if self.probe.is_none()
-                                && let Some(decoder) = &*self.decoder.borrow()
-                            {
-                                self.probe = decoder.shared.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if let Some(decoder) = &*self.decoder.borrow() {
+                                if self.probe.is_none() {
+                                    self.probe = decoder.shared.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                }
+                                self.cpu_only |= decoder.shared.gpu_failed.load(Ordering::Relaxed);
                             }
                             if let Message::Frame(_) = message {
                                 self.run_frames += 1;
@@ -1396,6 +1507,7 @@ impl Playback {
                         // run starts decoding now.
                         let shown_until = self.position() + 1.0 / self.rate();
                         self.end_seen = Some(shown_until);
+                        self.end_overrun = false;
                         let next = self.next.replace(None);
                         self.stop_decoder();
                         self.run_frames = 0;
@@ -1711,7 +1823,7 @@ pub mod checks {
 
     pub fn decoding_reads_only_local_files() {
         let p = probe(CLIP);
-        let args: Vec<String> = ffmpeg_args(Path::new("/v/a b.mp4"), &p, 1.5, (640, 360), 60.0)
+        let args: Vec<String> = ffmpeg_args(Path::new("/v/a b.mp4"), &p, 1.5, (640, 360), 60.0, false)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
@@ -1721,7 +1833,7 @@ pub mod checks {
         assert_eq!(args[at("-i") + 1], "file:/v/a b.mp4");
         assert_eq!(args[at("-ss") + 1], "1.500000");
         assert!(at("-xerror") < at("-i"), "a damaged file fails rather than ends");
-        let from_start: Vec<_> = ffmpeg_args(Path::new("/v/a.h264"), &p, 0.0, (64, 36), 60.0)
+        let from_start: Vec<_> = ffmpeg_args(Path::new("/v/a.h264"), &p, 0.0, (64, 36), 60.0, false)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
@@ -1755,6 +1867,8 @@ pub mod checks {
         frames: mpsc::SyncSender<Message>,
         started: f64,
         area: (u32, u32),
+        gpu: bool,
+        shared: Arc<DecoderShared>,
     }
 
     fn frame(pts: f64) -> VideoFrame {
@@ -1789,7 +1903,7 @@ pub mod checks {
                 let (control, _) = mpsc::channel();
                 let shared = Arc::new(DecoderShared::default());
                 *shared.probe.lock().unwrap() = Some(probe.clone());
-                fakes.push(Fake { frames: frames_tx, started: request.start, area: request.area });
+                fakes.push(Fake { frames: frames_tx, started: request.start, area: request.area, gpu: request.gpu, shared: shared.clone() });
                 Some(Decoder { frames, control, shared })
             })
         }
@@ -2147,7 +2261,7 @@ pub mod checks {
             startup: STARTUP,
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), gpu: false, tail: false };
         let decoder = spawn_waiting(&tools, request, wake);
         wait_for("a frame", || match decoder.frames.try_recv() {
             Ok(Message::Frame(_)) => true,
@@ -2177,7 +2291,7 @@ pub mod checks {
             startup: STARTUP,
         };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), gpu: false, tail: false };
         let decoder = spawn_waiting(&tools, request, wake);
         let shared = decoder.shared.clone();
         wait_for("ffprobe's pid", || std::fs::read_to_string(&pids).is_ok_and(|s| s.ends_with('\n')));
@@ -2196,7 +2310,7 @@ pub mod checks {
         let run = |ffmpeg: OsString| {
             let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
             let (wake, woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), tail: false };
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), gpu: false, tail: false };
             let decoder = spawn_waiting(&tools, request, wake);
             let mut frames = 0;
             loop {
@@ -2252,6 +2366,7 @@ pub mod checks {
                 probe: (!probing).then(|| probe(CLIP)),
                 start: 0.0,
                 area: (64, 36),
+                gpu: false,
                 tail: false,
             };
             let decoder = spawn_waiting(&tools, request, wake);
@@ -2316,7 +2431,7 @@ pub mod checks {
 
         let run = |path: &Path| {
             let (wake, _woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (64, 48), tail: false };
+            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (64, 48), gpu: false, tail: false };
             let decoder = spawn_waiting(&Tools::default(), request, wake);
             let mut frames = 0;
             loop {
@@ -2347,7 +2462,7 @@ pub mod checks {
         let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero", frame_bytes * (QUEUE_FRAMES * 4)));
         let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
         let (wake, woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 1.0, area: (64, 36), tail: true };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 1.0, area: (64, 36), gpu: false, tail: true };
         let decoder = spawn_waiting(&tools, request, wake);
         // No one drains until the end has come.
         wait_for("the wake", || woken.try_recv().is_ok());
@@ -2539,6 +2654,54 @@ pub mod checks {
         assert_eq!(h.fakes.len(), 3, "the second: prefetched 0.7 s before the seen end");
     }
 
+    /// Frames go on past the expected end (a header that undercounts): the
+    /// prefetch goes, this run makes no new one, and its real end sets the next.
+    pub fn an_underestimated_end_drops_the_prefetch() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        for i in 0..40 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(1300));
+        assert_eq!(h.fakes.len(), 2, "prefetched for the 2 s the file claims");
+        h.step(t0 + Duration::from_millis(2800));
+        assert!(h.playback.next.borrow().is_none(), "past the claimed end: dropped");
+        h.step(t0 + Duration::from_millis(3500));
+        assert_eq!(h.fakes.len(), 2, "and not started again this run");
+        let _ = h.fakes[0].frames.send(Message::End);
+        h.step(t0 + Duration::from_millis(3900));
+        assert_eq!(h.fakes.len(), 3, "the loop starts the ordinary way");
+        assert_eq!(h.playback.end_seen, Some(4.0));
+        for i in 0..40 {
+            let _ = h.fakes[2].frames.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0 + Duration::from_millis(4000));
+        h.step(t0 + Duration::from_millis(7300));
+        assert_eq!(h.fakes.len(), 4, "the next loop prefetches from the real end");
+    }
+
+    /// A file whose GPU decoding failed is not tried on the GPU again, nor
+    /// is its next loop's prefetch.
+    pub fn a_gpu_failure_is_remembered_for_the_file() {
+        let mut h = Harness::new();
+        let t0 = Instant::now();
+        h.step(t0);
+        assert!(h.fakes[0].gpu || cfg!(target_os = "macos") || CUDA_OFF.load(Ordering::Relaxed));
+        h.fakes[0].shared.gpu_failed.store(true, Ordering::Relaxed);
+        for i in 0..20 {
+            h.send(Message::Frame(frame(i as f64 / 10.0)));
+        }
+        h.step(t0);
+        h.step(t0 + Duration::from_millis(1300));
+        assert_eq!(h.fakes.len(), 2);
+        assert!(!h.fakes[1].gpu, "the prefetch goes the ordinary way");
+        h.wanted.seek = Some((0.5, "s".into()));
+        h.step(t0 + Duration::from_millis(1400));
+        assert!(!h.fakes.last().unwrap().gpu);
+    }
+
     pub fn without_a_duration_the_loop_starts_at_the_end() {
         let mut h = Harness::new();
         h.probe.duration = None;
@@ -2600,6 +2763,7 @@ pub mod checks {
                 probe: (!probing).then(|| probe(CLIP)),
                 start: 0.0,
                 area: (64, 36),
+                gpu: false,
                 tail: false,
             };
             let started = Instant::now();
@@ -2621,7 +2785,7 @@ pub mod checks {
         let ffprobe = script(dir.path(), "ffprobe", "echo 'not a video' >&2\n(sleep 3 >/dev/null) &\nexit 1");
         let tools = Tools { ffprobe, ffmpeg: "unused".into(), startup: STARTUP };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), gpu: false, tail: false };
         let started = Instant::now();
         let decoder = spawn_waiting(&tools, request, wake);
         let message = decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message");
@@ -2647,7 +2811,7 @@ pub mod checks {
         let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero", 64 * 36 * 4));
         let tools = Tools { ffprobe, ffmpeg, startup: STARTUP };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), gpu: false, tail: false };
         let started = Instant::now();
         let decoder = spawn_waiting(&tools, request, wake);
         let message = decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message");
@@ -2673,7 +2837,7 @@ pub mod checks {
         let mut released = Vec::new();
         for started in 1..=8 {
             let (wake, _woken) = async_channel::bounded(1);
-            let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), tail: false };
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: None, start: 0.0, area: (64, 36), gpu: false, tail: false };
             let decoder = spawn_waiting(&tools, request, wake);
             // Cancel only once this child has said who it is.
             wait_for("the child's pid", || {
@@ -2779,7 +2943,7 @@ pub mod checks {
         let ffmpeg = script(dir.path(), "ffmpeg", "(sleep 5) &\nexec sleep 30");
         let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), gpu: false, tail: false };
         let decoder = spawn_waiting(&tools, request, wake);
         std::thread::sleep(Duration::from_millis(100));
         // Cancel, keeping the receiver: it disconnects once the reader is gone.
@@ -2801,7 +2965,7 @@ pub mod checks {
         let ffmpeg = script(dir.path(), "ffmpeg", &format!("head -c {} /dev/zero\n(sleep 5) &\nexit 0", 64 * 36 * 4 * 2));
         let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup: STARTUP };
         let (wake, _woken) = async_channel::bounded(1);
-        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), tail: false };
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), gpu: false, tail: false };
         let started = Instant::now();
         let decoder = spawn_waiting(&tools, request, wake);
         let mut frames = 0;
@@ -2815,5 +2979,132 @@ pub mod checks {
         assert_eq!(frames, 2);
         wait_for("the slot to be released", || decoder.shared.released.load(Ordering::Acquire));
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// The GPU chain: NVDEC decoding, resizing on the GPU in halving steps,
+    /// one thread each; everything else as in the ordinary chain.
+    pub fn the_gpu_chain_resizes_on_the_gpu() {
+        let mut p = probe(CLIP);
+        p.width = 3840;
+        p.height = 2160;
+        assert_eq!(gpu_scale(&p, (1280, 720)), "scale_cuda=1920:1080:format=nv12,scale_cuda=1280:720:format=nv12");
+        assert_eq!(gpu_scale(&p, (640, 360)), "scale_cuda=1920:1080:format=nv12,scale_cuda=960:540:format=nv12,scale_cuda=640:360:format=nv12");
+        assert_eq!(gpu_scale(&probe(CLIP), (1280, 720)), "scale_cuda=1280:720:format=nv12");
+        assert_eq!(gpu_scale(&probe(CLIP), (640, 360)), "scale_cuda=640:360:format=nv12");
+        let args: Vec<String> = ffmpeg_args(Path::new("/v/a.mp4"), &p, 1.5, (1280, 720), 60.0, true)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        let at = |s: &str| args.iter().position(|a| a == s).unwrap();
+        for (flag, value) in [("-threads", "1"), ("-hwaccel", "cuda"), ("-hwaccel_output_format", "cuda"), ("-ss", "1.500000")] {
+            assert_eq!(args[at(flag) + 1], value);
+            assert!(at(flag) < at("-i"), "{flag} is an input option");
+        }
+        assert!(at("-xerror") < at("-i") && args[at("-protocol_whitelist") + 1] == "file");
+        assert_eq!(args[at("-vf") + 1], "scale_cuda=1920:1080:format=nv12,scale_cuda=1280:720:format=nv12,hwdownload,format=nv12,scale=flags=fast_bilinear,setsar=1,format=bgra");
+        assert_eq!(args[at("-filter_threads") + 1], "1");
+        assert_eq!(args[at("-map") + 1], "0:0");
+        assert!(args.windows(2).any(|w| w == ["-fps_mode", "cfr"]) && args.windows(2).any(|w| w == ["-r", "60"]));
+    }
+
+    /// Serializes the checks that touch [`CUDA_OFF`].
+    static GPU_CHECKS: Mutex<()> = Mutex::new(());
+
+    /// The GPU attempt fails (or hangs) before its first frame: the ordinary
+    /// chain takes over unseen. A failure naming CUDA turns the GPU off for
+    /// the process; another only for the file. Both failing is one error.
+    #[cfg(target_os = "linux")]
+    pub fn a_failed_gpu_attempt_falls_back_unseen() {
+        let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new();
+        let frame_bytes = 64 * 36 * 4;
+        let ffmpeg = |name: &str, on_gpu: &str| {
+            script(dir.path(), name, &format!(
+                "case \"$*\" in *\"-hwaccel cuda\"*) {on_gpu} ;; esac\nhead -c {} /dev/zero",
+                frame_bytes * 2
+            ))
+        };
+        let run = |ffmpeg: OsString, startup: Duration| {
+            let tools = Tools { ffprobe: "unused".into(), ffmpeg, startup };
+            let (wake, _woken) = async_channel::bounded(1);
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), gpu: true, tail: false };
+            let decoder = spawn_waiting(&tools, request, wake);
+            let mut messages = Vec::new();
+            loop {
+                match decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message") {
+                    Message::Frame(_) => messages.push("frame".to_owned()),
+                    Message::End => return (messages, None, decoder.shared.gpu_failed.load(Ordering::Relaxed)),
+                    Message::Failed(e) => return (messages, Some(e), decoder.shared.gpu_failed.load(Ordering::Relaxed)),
+                }
+            }
+        };
+        CUDA_OFF.store(false, Ordering::Relaxed);
+        // An unsupported codec: the file falls back, the GPU stays on.
+        let (frames, error, failed) = run(ffmpeg("codec", "echo 'Impossible to convert between the formats' >&2; exit 1"), STARTUP);
+        assert_eq!((frames.len(), error, failed), (2, None, true));
+        assert!(!CUDA_OFF.load(Ordering::Relaxed));
+        // A hang on the GPU: the ordinary chain after the deadline.
+        let (frames, error, _) = run(ffmpeg("hang", "exec sleep 30"), Duration::from_millis(300));
+        assert_eq!((frames.len(), error), (2, None));
+        // No CUDA at all: off for the process.
+        let (frames, error, _) = run(ffmpeg("nocuda", "echo 'Cannot load libcuda.so.1' >&2; exit 1"), STARTUP);
+        assert_eq!((frames.len(), error), (2, None));
+        assert!(CUDA_OFF.load(Ordering::Relaxed));
+        CUDA_OFF.store(false, Ordering::Relaxed);
+        // Both chains fail: one error, the ordinary chain's.
+        let both = script(dir.path(), "both", "case \"$*\" in *\"-hwaccel cuda\"*) echo gpu-error >&2 ;; *) echo cpu-error >&2 ;; esac\nexit 1");
+        let (frames, error, _) = run(both, STARTUP);
+        assert_eq!((frames.len(), error.as_deref()), (0, Some("cpu-error")));
+        // A turned picture never tries the GPU.
+        let args = dir.path().join("args");
+        let recorder = script(dir.path(), "recorder", &format!("echo \"$*\" >> {}\nhead -c {} /dev/zero", args.display(), frame_bytes));
+        let mut turned = probe(CLIP);
+        turned.rotated = true;
+        let tools = Tools { ffprobe: "unused".into(), ffmpeg: recorder, startup: STARTUP };
+        let (wake, _woken) = async_channel::bounded(1);
+        let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(turned.clone()), start: 0.0, area: (64, 36), gpu: true, tail: false };
+        let decoder = spawn_waiting(&tools, request, wake);
+        assert!(matches!(decoder.frames.recv_timeout(Duration::from_secs(5)), Ok(Message::Frame(_))));
+        let recorded = std::fs::read_to_string(&args).unwrap();
+        assert_eq!(recorded.lines().count(), 1);
+        assert!(!recorded.contains("cuda"), "{recorded}");
+        CUDA_OFF.store(false, Ordering::Relaxed);
+    }
+
+    /// Real ffmpeg, when installed: the GPU chain plays (or falls back where
+    /// there is no CUDA) a large and a turned clip.
+    #[cfg(unix)]
+    pub fn real_files_play_through_the_gpu_chain() {
+        let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        if Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).status().is_err() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = TempDir::new();
+        let clip = dir.path().join("big.mp4");
+        assert!(Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip).status().unwrap().success());
+        let turned = dir.path().join("turned.mp4");
+        assert!(Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-display_rotation:v:0", "90", "-i"]).arg(&clip)
+            .args(["-c", "copy"]).arg(&turned).status().unwrap().success());
+        for path in [&clip, &turned] {
+            let (wake, _woken) = async_channel::bounded(1);
+            let request = || DecodeRequest { path: path.to_path_buf(), probe: None, start: 0.0, area: (320, 320), gpu: true, tail: false };
+            let decoder = spawn_waiting(&Tools::default(), request, wake);
+            let mut frames = Vec::new();
+            loop {
+                match decoder.frames.recv_timeout(Duration::from_secs(30)).expect("a message") {
+                    Message::Frame(frame) => frames.push(frame),
+                    Message::End => break,
+                    Message::Failed(e) => panic!("{}: {e}", path.display()),
+                }
+            }
+            assert_eq!(frames.len(), 30, "{}", path.display());
+            let size = frames[0].image.size(0);
+            let expected = if path == &turned { (180, 320) } else { (320, 180) };
+            assert_eq!((size.width.0, size.height.0), (expected.0 as i32, expected.1 as i32), "{}", path.display());
+        }
     }
 }
