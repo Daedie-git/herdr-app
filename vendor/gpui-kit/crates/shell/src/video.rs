@@ -495,6 +495,18 @@ fn reap_later(child: Child) -> Result<(), Child> {
     Ok(())
 }
 
+/// Whether a poll shows the child reaped: it exited, or there is no child left
+/// to wait for. A transient error (an interrupted call) keeps it.
+fn gone(poll: std::io::Result<Option<std::process::ExitStatus>>) -> bool {
+    match poll {
+        Ok(status) => status.is_some(),
+        #[cfg(unix)]
+        Err(error) => error.raw_os_error() == Some(libc::ECHILD),
+        #[cfg(not(unix))]
+        Err(_) => false,
+    }
+}
+
 /// The reaper: waits on every child it was handed, each as it exits.
 fn reap(children: mpsc::Receiver<Child>) {
     let mut pending: Vec<Child> = Vec::new();
@@ -510,55 +522,66 @@ fn reap(children: mpsc::Receiver<Child>) {
             Err(mpsc::RecvTimeoutError::Disconnected) if pending.is_empty() => return,
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(100)),
         }
-        pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        pending.retain_mut(|child| !gone(child.try_wait()));
     }
 }
 
-/// Keeps the last lines a child wrote to stderr, and the hardware decoder
-/// ffmpeg names at `-v verbose`.
-fn drain_stderr(child: &mut Child, shared: Option<Arc<DecoderShared>>) -> Stderr {
-    let tail = Arc::new(Mutex::new(Vec::new()));
-    let mut thread = None;
-    if let Some(stderr) = child.stderr.take() {
-        let tail = tail.clone();
-        thread = std::thread::Builder::new().name("video-stderr".into()).spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if let Some(shared) = &shared
-                    && let Some(at) = line.find("Using auto hwaccel type ")
-                {
-                    let name = line[at + 24..].split_whitespace().next().unwrap_or("").to_owned();
-                    *shared.hwaccel.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
-                }
-                let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
-                if tail.len() == 4 {
-                    tail.remove(0);
-                }
-                tail.push(line);
-            }
-        }).ok();
-    }
-    Stderr { tail, thread }
-}
+/// Where a child's stderr goes: an anonymous file, never a pipe, so nothing
+/// waits on it, whatever keeps it open. Read after the child has gone.
+struct Stderr(std::fs::File);
 
-struct Stderr {
-    tail: Arc<Mutex<Vec<String>>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-/// The last thing a child that has exited wrote to stderr, or `fallback`.
-/// Something the child started may keep its stderr open: the reader gets a
-/// moment to finish, then is left to it.
-fn last_error(stderr: Stderr, fallback: String) -> String {
-    if let Some(thread) = stderr.thread {
-        let until = Instant::now() + Duration::from_millis(100);
-        while !thread.is_finished() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+impl Stderr {
+    fn new() -> std::io::Result<Stderr> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "gpui-shell-video-stderr-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        // Windows cannot remove an open file: it goes when the last handle closes.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0400_0000);
+        let file = options.open(&path)?;
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&path);
+        Ok(Stderr(file))
     }
-    let tail = stderr.tail.lock().unwrap_or_else(|e| e.into_inner());
-    tail.iter().rev().find(|line| !line.trim().is_empty()).cloned().unwrap_or(fallback)
+
+    fn stdio(&self) -> Stdio {
+        self.0.try_clone().map_or_else(|_| Stdio::null(), Stdio::from)
+    }
+
+    /// The end of what the child wrote: at most the last 8 KiB.
+    fn tail(&self) -> String {
+        use std::io::{Seek, SeekFrom};
+        let mut file = &self.0;
+        let length = file.seek(SeekFrom::End(0)).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(length.saturating_sub(8192)));
+        let mut bytes = Vec::new();
+        let _ = file.take(8192).read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The last line a child wrote, or `fallback`.
+    fn last_error(&self, fallback: String) -> String {
+        self.tail().lines().rev().find(|line| !line.trim().is_empty()).map_or(fallback, str::to_owned)
+    }
+
+    /// The hardware decoder ffmpeg names at `-v verbose`, near the start.
+    fn hwaccel(&self) -> Option<String> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = &self.0;
+        let _ = file.seek(SeekFrom::Start(0));
+        let mut bytes = Vec::new();
+        let _ = file.take(64 * 1024).read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes);
+        let at = text.find("Using auto hwaccel type ")?;
+        Some(text[at + 24..].split_whitespace().next().unwrap_or("").to_owned())
+    }
 }
 
 /// Waits for a child to exit while still answering a cancel: `None` when
@@ -608,17 +631,20 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let probe = match request.probe {
         Some(probe) => probe,
         None => {
+            let stderr = match Stderr::new() {
+                Ok(stderr) => stderr,
+                Err(error) => return fail(format!("cannot run ffprobe: {error}")),
+            };
             let child = Command::new(&tools.ffprobe)
                 .args(ffprobe_args(&request.path))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(stderr.stdio())
                 .spawn();
             let mut child = match child {
                 Ok(child) => Reaped(Some(child), leftover),
                 Err(error) => return fail(format!("cannot run ffprobe: {error}")),
             };
-            let tail = drain_stderr(&mut *child, None);
             let mut stdout = child.stdout.take().expect("piped");
             let to_supervisor = control.clone();
             let _ = std::thread::Builder::new().name("video-probe".into()).spawn(move || {
@@ -644,7 +670,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 .map_err(|error| error.to_string())
                 .and_then(|out| match status {
                     Ok(status) if status.success() => parse_probe(&out),
-                    _ => Err(last_error(tail, "ffprobe failed".into())),
+                    _ => Err(stderr.last_error("ffprobe failed".into())),
                 });
             match probe {
                 Ok(probe) => probe,
@@ -658,17 +684,20 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let fps = probe.rate();
     // A run's own deadline: probing has had its share.
     let deadline = Instant::now() + tools.startup;
+    let stderr = match Stderr::new() {
+        Ok(stderr) => stderr,
+        Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
+    };
     let child = Command::new(&tools.ffmpeg)
         .args(ffmpeg_args(&request.path, &probe, request.start, size, fps, request.verbose))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(stderr.stdio())
         .spawn();
     let mut child = match child {
         Ok(child) => Reaped(Some(child), leftover),
         Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
     };
-    let tail = drain_stderr(&mut *child, request.verbose.then(|| shared.clone()));
     let mut stdout = child.stdout.take().expect("piped");
     let reader_frames = frames.clone();
     let reader_wake = wake.clone();
@@ -741,13 +770,24 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
     let end = loop {
         match next_control(&control_rx, (!started).then_some(deadline)) {
             Some(Control::Read(end)) => break end,
-            Some(Control::Started) => started = true,
+            Some(Control::Started) => {
+                started = true;
+                if request.verbose {
+                    *shared.hwaccel.lock().unwrap_or_else(|e| e.into_inner()) = stderr.hwaccel();
+                }
+            }
             Some(_) => continue,
             None if !started && Instant::now() >= deadline && !cancelled() => return fail(timed_out()),
             None => return,
         }
     };
-    let Some(status) = exit_or_cancel(&mut *child, &control_rx, None) else { return };
+    // Output closed before a frame: the file has still not opened.
+    let Some(status) = exit_or_cancel(&mut *child, &control_rx, (!started).then_some(deadline)) else {
+        if !started && Instant::now() >= deadline && !cancelled() {
+            fail(timed_out());
+        }
+        return;
+    };
     match (end, status) {
         (ReadEnd::Dropped, _) => {}
         (ReadEnd::Clean, Ok(status)) if status.success() => {
@@ -761,7 +801,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 (_, Ok(status)) => format!("ffmpeg failed ({status})"),
                 (_, Err(error)) => format!("ffmpeg failed: {error}"),
             };
-            let message = last_error(tail, fallback);
+            let message = stderr.last_error(fallback);
             if frames.send(Message::Failed(message)).is_ok() {
                 let _ = wake.try_send(());
             }
@@ -2196,8 +2236,10 @@ pub mod checks {
     pub fn a_file_that_never_opens_times_out() {
         let dir = TempDir::new();
         let stuck = script(dir.path(), "stuck", "exec sleep 30");
-        for probing in [true, false] {
-            let tools = Tools { ffprobe: stuck.clone(), ffmpeg: stuck.clone(), startup: Duration::from_millis(300) };
+        // Closes its output at once and stays: no frame ever comes.
+        let silent = script(dir.path(), "silent", "exec 1>&-\nexec sleep 30");
+        for (probing, ffmpeg) in [(true, &stuck), (false, &stuck), (false, &silent)] {
+            let tools = Tools { ffprobe: stuck.clone(), ffmpeg: ffmpeg.clone(), startup: Duration::from_millis(300) };
             let (wake, _woken) = async_channel::bounded(1);
             let request = || DecodeRequest {
                 path: "/x.fifo".into(),
@@ -2234,13 +2276,22 @@ pub mod checks {
         let shared = decoder.shared.clone();
         wait_for("the slot to be released", || shared.released.load(Ordering::Acquire));
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        // Nothing reads a pipe that something else holds open.
+        let readers = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim() == "video-stderr")
+            .count();
+        assert_eq!(readers, 0);
     }
 
-    /// Cancelled children are reaped by one shared thread, not one each.
+    /// Cancelled children are reaped by one shared thread, not one each, and
+    /// every one of them is reaped: none is left a zombie.
     #[cfg(target_os = "linux")]
     pub fn one_reaper_reaps_every_cancelled_child() {
         let dir = TempDir::new();
-        let ffprobe = script(dir.path(), "ffprobe", "exec sleep 30");
+        let pids = dir.path().join("pids");
+        let ffprobe = script(dir.path(), "ffprobe", &format!("echo $$ >> {}\nexec sleep 30", pids.display()));
         let tools = Tools { ffprobe, ffmpeg: "unused".into(), startup: STARTUP };
         let mut released = Vec::new();
         for _ in 0..8 {
@@ -2259,5 +2310,19 @@ pub mod checks {
             .filter(|name| name.trim() == "video-reap")
             .count();
         assert!(reapers <= 1, "{reapers} reaper threads");
+        let pids = std::fs::read_to_string(&pids).unwrap();
+        assert_eq!(pids.lines().count(), 8);
+        for pid in pids.lines() {
+            wait_for("every child to be reaped", || !alive(pid));
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn the_reaper_drops_a_child_only_once_it_is_gone() {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(gone(Ok(Some(std::process::ExitStatus::from_raw(0)))));
+        assert!(!gone(Ok(None)));
+        assert!(!gone(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))), "retried");
+        assert!(gone(Err(std::io::Error::from_raw_os_error(libc::ECHILD))), "nothing left to reap");
     }
 }

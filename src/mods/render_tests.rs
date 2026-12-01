@@ -1758,6 +1758,8 @@ video_checks!(
     a_failure_does_not_wait_for_stderr_to_close,
     #[cfg(target_os = "linux")]
     one_reaper_reaps_every_cancelled_child,
+    #[cfg(unix)]
+    the_reaper_drops_a_child_only_once_it_is_gone,
     #[cfg(target_os = "linux")]
     a_cancel_is_heard_after_a_child_closes_its_output,
     #[cfg(unix)]
