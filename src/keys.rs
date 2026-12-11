@@ -63,6 +63,20 @@ pub struct CommandBinding {
     pub value: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A readline word move bound to an arrow (`send:\u001bb` on Left,
+/// `send:\u001bf` on Right): terminals send Windows' word move to a Windows console.
+#[derive(Clone, PartialEq, gpui::Action, serde::Deserialize)]
+#[action(no_json)]
+pub struct WordMove {
+    pub text: String,
+}
+
+fn word_move(keys: &str, action: &str, os: gpui::OperatingSystem) -> Option<WordMove> {
+    let key = gpui::Keystroke::parse_with_os(keys.split_whitespace().last()?, os).ok()?.key;
+    let text = action.strip_prefix("send:")?;
+    matches!((text, key.as_str()), ("\x1bb", "left") | ("\x1bf", "right")).then(|| WordMove { text: text.to_owned() })
+}
+
 impl CommandBinding {
     pub fn command(&self) -> Result<(String, serde_json::Value), String> {
         use serde_json::{Value, json};
@@ -236,6 +250,7 @@ fn load_text(path: &std::path::Path, defaults: &str, originals: &[&str]) -> Resu
 
 pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
     let sections: Sections = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let os = cx.platform_info().os;
     let mut out = Vec::new();
     let mut problems = Vec::new();
     for (section, keys) in &sections {
@@ -272,6 +287,8 @@ pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
                     continue;
                 }
                 Box::new(NoAction)
+            } else if let Some(word) = word_move(keys, string.as_deref().unwrap_or_default(), os) {
+                Box::new(word)
             } else {
                 let action = string.as_ref().expect("string binding");
                 #[cfg(target_os = "macos")]
@@ -280,7 +297,7 @@ pub fn parse(text: &str, cx: &App) -> Result<Vec<KeyBinding>, String> {
                 let native: Option<Box<dyn gpui::Action>> = None;
                 native.unwrap_or_else(|| Box::new(ShellAction::new(action.clone())))
             };
-            let binding = KeyBinding::load_with_dummy_mapper(keys, action, predicate.clone(), false, None, cx.platform_info().os);
+            let binding = KeyBinding::load_with_dummy_mapper(keys, action, predicate.clone(), false, None, os);
             match binding {
                 Ok(b) => out.push(b),
                 Err(e) => problems.push(format!("{section}.{keys}: {e}")),
@@ -340,6 +357,20 @@ mod tests {
         ] {
             assert_eq!(shortcut_label(keys), if cfg!(target_os = "macos") { mac } else { linux }, "{keys}");
         }
+    }
+
+    #[gpui::test]
+    fn only_readline_word_moves_on_arrows_become_word_moves(cx: &mut gpui::TestAppContext) {
+        let text = r#"{"terminal":{"ctrl-left":"send:\u001bb","alt-right":"send:\u001bf","f2 left":"send:\u001bb","ALT-LEFT":"send:\u001bb","f2":"send:\u001bb","left":"send:\u001bf","ctrl-backspace":"send:\u0017"}}"#;
+        let (bindings, os) = cx.read(|cx| (super::parse(text, cx).unwrap(), cx.platform_info().os));
+        let mut words: Vec<(String, String)> = bindings.iter()
+            .filter_map(|b| {
+                let word = b.action().as_any().downcast_ref::<super::WordMove>()?;
+                Some((b.keystrokes().iter().map(|k| k.unparse(os)).collect::<Vec<_>>().join(" "), word.text.clone()))
+            })
+            .collect();
+        words.sort();
+        assert_eq!(words, [("alt-left".into(), "\x1bb".into()), ("alt-right".into(), "\x1bf".into()), ("ctrl-left".into(), "\x1bb".into()), ("f2 left".into(), "\x1bb".into())]);
     }
 
     #[test]

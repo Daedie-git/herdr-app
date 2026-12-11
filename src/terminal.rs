@@ -2100,6 +2100,21 @@ fn key_bytes_with_alt_override(vt: &mut vt::Vt, ev: &KeyDownEvent, force_alt: bo
     Some(vt.encode_key_with_alt_override(key, mods, consumed, text.as_deref(), unshifted, force_alt))
 }
 
+/// A readline word move bound to Left/Right. A Windows console reads ESC b
+/// and ESC f as Alt+B/F, which PowerShell types as letters; there they go as
+/// Ctrl+Left/Right, Windows' word moves.
+fn word_move_bytes(vt: &mut vt::Vt, text: &str) -> Vec<u8> {
+    let arrow = match text {
+        "\x1bb" => GHOSTTY_KEY_ARROW_LEFT,
+        "\x1bf" => GHOSTTY_KEY_ARROW_RIGHT,
+        _ => return text.as_bytes().to_vec(),
+    };
+    if !vt.win32.on {
+        return text.as_bytes().to_vec();
+    }
+    vt.encode_key(arrow, GHOSTTY_MODS_CTRL as GhosttyMods, 0, None, None)
+}
+
 fn control_alias_bytes(vt: &mut vt::Vt, key: GhosttyKey, text: &str, shifted: bool, legacy: Vec<u8>) -> Vec<u8> {
     // libghostty has no mode-2 getter. Probe with printable base text so its
     // encoder can preserve the chord when modifyOtherKeys requests CSI 27.
@@ -3343,6 +3358,12 @@ impl Render for TerminalView {
                     Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
                     Some(text) => this.send(text.as_bytes()),
                     None => cx.propagate(),
+                }
+            }))
+            .on_action(cx.listener(|this, a: &crate::keys::WordMove, window, cx| {
+                if !this.find_field_focused(window, cx) {
+                    let bytes = word_move_bytes(&mut this.grid.borrow_mut().vt, &a.text);
+                    this.send(&bytes);
                 }
             }))
             .on_key_down(cx.listener(Self::key_down))
@@ -5518,7 +5539,7 @@ mod tests {
         assert_eq!(shown_title("\u{2839} \u{2838}"), "\u{2839} \u{2838}");
     }
 
-    use super::key_bytes;
+    use super::{key_bytes, word_move_bytes};
     use crate::vt::Vt;
     use gpui::{KeyDownEvent, Keystroke, Modifiers};
 
@@ -6232,6 +6253,19 @@ mod tests {
         assert_eq!(send(&mut vt, "enter"), "\r");
         vt.write(b"\x1b[?9001l");
         assert_eq!(send(&mut vt, "shift-enter"), "\x1b[27;2;13~");
+    }
+
+    #[test]
+    fn readline_word_moves_go_as_windows_word_keys_to_a_windows_console() {
+        let mut vt = Vt::new(20, 3);
+        assert_eq!(word_move_bytes(&mut vt, "\x1bb"), b"\x1bb");
+        vt.write(b"\x1b[?9001h");
+        assert_eq!(word_move_bytes(&mut vt, "\x1bb"), b"\x1b[1;5D");
+        assert_eq!(word_move_bytes(&mut vt, "\x1bf"), b"\x1b[1;5C");
+        vt.write(b"\x1b[=7;1u");
+        assert_eq!(word_move_bytes(&mut vt, "\x1bb"), b"\x1b[1;5:1D", "in the program's keyboard mode");
+        vt.write(b"\x1b[?9001l");
+        assert_eq!(word_move_bytes(&mut vt, "\x1bf"), b"\x1bf");
     }
 
     #[test]
