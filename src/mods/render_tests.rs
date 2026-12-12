@@ -1997,3 +1997,110 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
 }
+
+// Run herdr-shell's video checks alongside the app's render tests.
+macro_rules! video_checks {
+    ($($(#[$attr:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$attr])*
+        #[test]
+        fn $name() {
+            herdr_shell::video::checks::$name();
+        }
+    )*};
+}
+
+video_checks!(
+    probe_reads_the_first_real_video_stream,
+    output_fits_the_box_and_never_grows,
+    decoding_reads_only_local_files,
+    paths_are_resolved_lexically,
+    two_frames_play_on_the_clock_from_the_first_frame_shown,
+    a_late_paint_shows_the_newest_due_frame,
+    pausing_stops_the_decoder_and_resumes_after_the_shown_frame,
+    a_paused_seek_shows_its_frame_and_stops_decoding,
+    truncated_input_fails_once_and_never_respawns,
+    looping_restarts_after_the_tail_and_not_looping_ends,
+    an_empty_looping_file_fails_instead_of_respawning,
+    a_seek_past_the_end_loops_to_the_start,
+    a_seek_past_the_end_not_looping_shows_the_last_frame,
+    a_seek_made_while_hidden_applies_once_shown,
+    a_hidden_video_decodes_nothing_and_goes_on_once_shown,
+    the_last_frame_shows_its_whole_duration_before_a_loop,
+    removed_waiting_videos_leave_the_wait_list,
+    a_result_from_a_released_run_is_discarded,
+    a_prefetched_loop_shows_its_first_frame_on_time,
+    a_prefetched_loop_is_dropped_when_it_will_not_play,
+    without_a_duration_the_loop_starts_at_the_end,
+    an_underestimated_end_drops_the_prefetch,
+    a_gpu_failure_is_remembered_for_the_file,
+    a_gpu_failure_midway_goes_on_the_ordinary_way,
+    a_gpu_failure_in_a_tail_search_searches_again,
+    a_recovery_that_cannot_seek_goes_from_the_start,
+    a_stuck_decoder_is_restarted_once_then_reported,
+    a_recovery_after_losing_cuda_decodes_in_software,
+    a_recovery_skip_stays_with_its_run,
+    a_recovery_hidden_while_it_opens_keeps_its_plan,
+    #[cfg(target_os = "linux")]
+    a_lingering_decoder_is_no_end,
+    a_run_whose_output_ended_waits_for_its_exit,
+    #[cfg(target_os = "linux")]
+    a_cancel_at_the_deadline_launches_nothing,
+    #[cfg(target_os = "linux")]
+    a_run_lives_only_while_it_reads,
+    a_slow_loop_opening_is_not_a_hang,
+    the_turn_is_decided_once,
+    #[cfg(unix)]
+    a_decoder_passes_over_frames_shown_before,
+    #[cfg(target_os = "linux")]
+    a_request_made_before_a_cooldown_keeps_off_the_gpu,
+    #[cfg(target_os = "linux")]
+    a_stuck_last_frame_search_does_not_hang,
+    the_gpu_chain_follows_the_chroma_and_the_display_matrix,
+    gpu_failures_are_told_apart,
+    #[cfg(target_os = "linux")]
+    a_timed_out_attempt_leaves_no_frame,
+    #[cfg(target_os = "linux")]
+    decoders_die_with_their_owner_and_not_before,
+    the_gpu_chain_resizes_on_the_gpu,
+    #[cfg(target_os = "linux")]
+    a_failed_gpu_attempt_falls_back_unseen,
+    #[cfg(unix)]
+    real_files_play_through_the_gpu_chain,
+    a_failed_prefetch_opens_the_loop_again,
+    a_stalled_run_holds_no_prefetch,
+    a_prefetch_uses_the_running_decoders_size,
+    a_loop_read_late_shows_its_first_frame_at_once,
+    later_loops_prefetch_from_where_the_video_ended,
+    turning_looping_off_before_the_loop_shows_stays_on_the_last_frame,
+    a_picture_fits_its_box_centered,
+    #[cfg(unix)]
+    a_tail_search_sends_only_the_last_frame,
+    #[cfg(target_os = "linux")]
+    a_file_that_never_opens_times_out,
+    #[cfg(target_os = "linux")]
+    a_failure_does_not_wait_for_stderr_to_close,
+    #[cfg(target_os = "linux")]
+    a_probe_does_not_wait_for_its_output_to_close,
+    #[cfg(target_os = "linux")]
+    one_reaper_reaps_every_cancelled_child,
+    #[cfg(target_os = "linux")]
+    output_files_are_bounded_and_read_in_place,
+    #[cfg(target_os = "linux")]
+    the_frame_reader_stops_with_its_supervisor,
+    #[cfg(target_os = "linux")]
+    a_finished_decoder_ends_while_its_pipe_is_held,
+    #[cfg(unix)]
+    the_reaper_drops_a_child_only_once_it_is_gone,
+    #[cfg(target_os = "linux")]
+    a_cancel_is_heard_after_a_child_closes_its_output,
+    #[cfg(unix)]
+    real_files_fail_when_damaged_and_play_from_their_start,
+    a_resize_restarts_the_decoder_once_the_size_holds,
+    time_reports_are_throttled_and_deduplicated,
+    #[cfg(target_os = "linux")]
+    dropping_a_decoder_with_a_full_queue_returns_at_once_and_reaps_ffmpeg,
+    #[cfg(target_os = "linux")]
+    dropping_a_decoder_while_probing_reaps_ffprobe,
+    #[cfg(unix)]
+    a_clean_end_and_a_short_read_are_told_apart,
+);

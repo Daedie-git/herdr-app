@@ -539,6 +539,8 @@ pub struct AppWindow {
     written_where: HashMap<String, String>,
     /// `herdr.seen` turns written but not yet back from the core.
     written_seen: HashMap<String, u64>,
+    /// Agent sessions being brought back: (address, `herdr.resume` label).
+    resuming: HashSet<(String, String)>,
     /// Agents the person is looking at, and the turn they were shared as seen at.
     looked: HashMap<String, u64>,
     watched: Watched,
@@ -670,6 +672,7 @@ impl AppWindow {
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
+            resuming: HashSet::new(),
             looked: HashMap::new(),
             watched: Watched::default(),
             live: HashMap::new(),
@@ -1936,6 +1939,50 @@ impl AppWindow {
         cx.notify();
     }
 
+    /// Agents whose terminal was lost and came back as a shell: their resume
+    /// command, typed at most once (agent_resume.rs). The label is claimed
+    /// and cleared first: a resume lost to a crash in between beats one typed twice.
+    fn resume_agents(&mut self, cx: &mut Context<Self>) {
+        use crate::agent_resume::{LABEL, claim, due, holds};
+        let label_of = |r: &Value| r.pointer(&format!("/labels/{LABEL}")).and_then(Value::as_str).map(str::to_owned);
+        self.resuming.retain(|(addr, label)| self.live.get(addr).and_then(label_of).as_ref() == Some(label));
+        for (addr, rec) in &self.live {
+            let (Some(line), Some(label)) = (due(rec), label_of(rec)) else { continue };
+            if !self.resuming.insert((addr.clone(), label.clone())) {
+                continue;
+            }
+            let (core, addr, mine) = (self.core.clone(), addr.clone(), claim());
+            cx.spawn(async move |this, cx| {
+                let set = |v: &str| json!({ "terminal": addr, "labels": { LABEL: v } });
+                let bg = cx.background_executor().clone();
+                let (c, claimed) = (core.clone(), set(&mine));
+                let result = async {
+                    bg.spawn(async move { c.call("terminal.label", claimed) }).await?;
+                    bg.timer(Duration::from_secs(1)).await;
+                    let (c, get, clear) = (core.clone(), json!({ "terminal": addr }), set(""));
+                    let rec = bg.spawn(async move { c.call("terminal.get", get) }).await?;
+                    if !holds(&rec, &mine) {
+                        return anyhow::Ok(());
+                    }
+                    tracing::info!("resuming {addr}: {line}");
+                    let (c, send) = (core.clone(), json!({ "terminal": addr, "text": line }));
+                    bg.spawn(async move {
+                        c.call("terminal.label", clear)?;
+                        // An error here may still deliver later: never retried.
+                        if let Err(e) = c.call_timeout("terminal.send", send, Duration::from_secs(90)) {
+                            tracing::warn!("a resume may not have been typed: {e:#}");
+                        }
+                        anyhow::Ok(())
+                    }).await
+                }.await;
+                let Err(e) = result else { return };
+                tracing::warn!("cannot resume {addr}: {e:#}");
+                let _ = this.update(cx, |this, _| this.resuming.remove(&(addr, label)));
+            })
+            .detach();
+        }
+    }
+
     /// Shares what the person looks at as `herdr.seen` (docs/labels.md): an
     /// agent on screen in the active window, once per turn while it stays
     /// there, so a phone marking it unread isn't undone by a screen nobody
@@ -2571,6 +2618,7 @@ impl AppWindow {
             obj.remove(crate::hc::AGENT_SINCE);
         }
         self.live = live;
+        self.resume_agents(cx);
         self.closing_terminals.retain(|addr, completed| !*completed || self.live.contains_key(addr));
         // A new sub-agent changes only this list; mods that show teams need to redraw.
         let terminals_changed = mods::publish_terminals(list);

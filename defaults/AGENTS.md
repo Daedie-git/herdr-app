@@ -141,7 +141,11 @@ the highlighted line shows where it will land.
   Terminal panes are kept by their machine's core (`keep: true`). A lost
   terminal (core crash, reboot, logout) gets a shell in its last folder,
   with the same address; its original command is never run again. Splits
-  and mod panes stay. An exited or killed terminal is closed, not restarted.
+  and mod panes stay. An agent with a resume hook comes back in its session:
+  Herdr types its resume command (`claude --resume <id>`) into that shell.
+  `herdr-app integrate claude|pi` installs the hook (ask the user first; it
+  edits their agent's settings). Other agents' hooks can do the same with
+  the `herdr.resume` label (`docs/labels.md` in the Herdr repo). An exited or killed terminal is closed, not restarted.
   Focus, zoom, recent spaces, settled tabs and seen attention stay on this screen.
 - Every terminal is a core terminal. Herdr labels the ones it starts with
   `herdr.space=<id>` and `herdr.tab=<id>`. **A terminal with those
@@ -1171,6 +1175,17 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every
   mod showing it, including images that were missing or invalid on first load.
+- Videos play natively (ffmpeg on the PATH, no sound): `video(path).id("v")`
+  from `gpui-kit`, with a path like `image`'s or an absolute local file.
+  `.paused(bool)`, `.looping(bool)` (default true), `.seek(seconds, token)`
+  (applied once per new token), `.on_time((t, duration, cx) => ...)` (at
+  most 4 a second; `duration` may be null) and `.on_error((message, cx) =>
+  ...)`. The picture fits the box, keeping its aspect. A paused video, or
+  one clipped out of view or in a hidden window, decodes nothing; at most 4
+  decoders run at once (a looping video starts its next loop just before the
+  end, so it briefly uses two). A seek past the end starts over when looping, else shows
+  the last frame. Older Herdr lacks it:
+  `import * as kit from "gpui-kit"` and `kit.video?.(...)`.
 - Read the default layout's `sheet-side`, `sheet-tabs` and `sheet-pane`
   as examples of sidebar, tab and pane header mods.
   The shipped `spaces`, `agents`, `tabs`, `pane`, `workspace-chrome`,

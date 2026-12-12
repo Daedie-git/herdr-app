@@ -4,6 +4,7 @@ import {
   div,
   svg,
   image,
+  video,
   list,
   uniform_list,
   PathBuilder,
@@ -848,6 +849,11 @@ export default class KitchenSink extends View {
           .gap(4)
           .child(svg("icon.svg").size(16).spin(1200))
           .child(image("pixel.png").size(16).loop("opacity", { from: 0.5, to: 1, period: 1000 }))
+          // Exercise the video API without starting a decoder in this fixture.
+          .child(
+            video("fixture.mp4").id("ks-video").absolute().size(0).paused(true).looping(false).seek(0, "start")
+              .on_time(() => {}).on_error(() => {}),
+          )
           .child(div().frames(["-", "\\", "|", "/"], 100))
           .child(window.paint_path(fillPath, grad).size(24))
           .child(window.paint_path(strokePath, "#38bdf8").size(24))
