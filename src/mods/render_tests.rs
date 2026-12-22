@@ -2086,6 +2086,8 @@ video_checks!(
     #[cfg(target_os = "linux")]
     output_files_are_bounded_and_read_in_place,
     #[cfg(target_os = "linux")]
+    only_a_gpu_attempt_may_write_the_drivers_cache,
+    #[cfg(target_os = "linux")]
     the_frame_reader_stops_with_its_supervisor,
     #[cfg(target_os = "linux")]
     a_finished_decoder_ends_while_its_pipe_is_held,

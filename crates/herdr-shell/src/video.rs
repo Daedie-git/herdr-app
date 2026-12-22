@@ -340,6 +340,13 @@ const PROBE_ENTRIES: &str = "stream=index,codec_type,width,height,pix_fmt,sample
 /// stderr). ffprobe's answer larger than this is refused, never cut short.
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 
+/// The most ffmpeg may write to any one file when it decodes on the GPU. The
+/// limit covers every file the process writes, not only its stderr: the NVIDIA
+/// driver keeps the compiled `scale_cuda` program in its cache (one file, 8 MB
+/// with driver 610). Refused that, it compiles for seconds, once per resize
+/// step, on every start.
+const MAX_GPU_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 fn ffprobe_args(path: &Path) -> Vec<OsString> {
     // Only the first video stream that is not a cover picture (`V:0`), and its
     // first frames, for a matrix of their own (decoding them costs a few
@@ -859,8 +866,8 @@ impl Capture {
     }
 }
 
-/// A child's output files stay small: on Unix a write past the limit (one
-/// byte more than [`MAX_OUTPUT_BYTES`], so going over shows) fails with
+/// The files a child writes stay bounded: on Unix a write past the limit (one
+/// byte more than `max_file`, so going over shows) fails with
 /// `EFBIG`; `SIGXFSZ` is ignored, so it is an error, never a killed child or a
 /// core dump. An inherited lower limit is kept: limits are only lowered.
 /// Frames go through a pipe, which the limit does not touch.
@@ -869,7 +876,7 @@ impl Capture {
 /// (`PR_SET_PDEATHSIG`), and so when Herdr does, however it ends: a decoder
 /// hung on the GPU must not outlive it. Children are started by their
 /// supervisor, which lives until they have exited or been killed.
-fn prepare_child(command: &mut Command) -> &mut Command {
+fn prepare_child(command: &mut Command, max_file: u64) -> &mut Command {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -889,7 +896,7 @@ fn prepare_child(command: &mut Command) -> &mut Command {
                         return Err(std::io::Error::other("the parent is gone"));
                     }
                 }
-                let cap = (MAX_OUTPUT_BYTES + 1) as libc::rlim_t;
+                let cap = (max_file + 1) as libc::rlim_t;
                 let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
                 if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -1004,7 +1011,7 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
                 (Ok(stdout), Ok(stderr)) => (stdout, stderr),
                 (Err(error), _) | (_, Err(error)) => return fail(format!("cannot run ffprobe: {error}")),
             };
-            let child = prepare_child(&mut Command::new(&tools.ffprobe))
+            let child = prepare_child(&mut Command::new(&tools.ffprobe), MAX_OUTPUT_BYTES)
                 .args(ffprobe_args(&request.path))
                 .stdin(Stdio::null())
                 .stdout(stdout.stdio())
@@ -1047,7 +1054,8 @@ fn supervise(job: Job, leftover: &std::cell::RefCell<Vec<Child>>) {
             Ok(stderr) => stderr,
             Err(error) => return fail(format!("cannot run ffmpeg: {error}")),
         };
-        let child = prepare_child(&mut Command::new(&tools.ffmpeg))
+        let max_file = if decode == Decode::Gpu { MAX_GPU_FILE_BYTES } else { MAX_OUTPUT_BYTES };
+        let child = prepare_child(&mut Command::new(&tools.ffmpeg), max_file)
             .args(ffmpeg_args(&request.path, &probe, request.start, size, fps, decode))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -3483,7 +3491,7 @@ pub mod checks {
     #[cfg(target_os = "linux")]
     pub fn output_files_are_bounded_and_read_in_place() {
         let capture = Capture::new().unwrap();
-        let status = prepare_child(&mut Command::new("sh"))
+        let status = prepare_child(&mut Command::new("sh"), MAX_OUTPUT_BYTES)
             .args(["-c", "exec head -c 8388608 /dev/zero >&2"])
             .stdout(Stdio::null())
             .stderr(capture.stdio())
@@ -3516,7 +3524,7 @@ pub mod checks {
                 });
             }
         }
-        let status = prepare_child(&mut command)
+        let status = prepare_child(&mut command, MAX_OUTPUT_BYTES)
             .args(["-c", "exec head -c 600000 /dev/zero >&2"])
             .stdout(Stdio::null())
             .stderr(capture.stdio())
@@ -3540,6 +3548,42 @@ pub mod checks {
         drop(child.stdin.take());
         child.wait().unwrap();
         assert_eq!(capture.last_error(String::new()), "actual-final-error");
+    }
+
+    /// The NVIDIA driver, inside ffmpeg, keeps compiled programs in files of
+    /// several megabytes: refused those, every GPU start takes seconds. Only
+    /// the GPU attempt may write them.
+    #[cfg(target_os = "linux")]
+    pub fn only_a_gpu_attempt_may_write_the_drivers_cache() {
+        const CACHE_BYTES: u64 = 8 * 1024 * 1024;
+        let mut inherited = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: one valid rlimit to fill.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut inherited) }, 0);
+        if (inherited.rlim_cur as u64) < CACHE_BYTES {
+            eprintln!("skipped: this process may not write {CACHE_BYTES} bytes itself");
+            return;
+        }
+        let _serial = GPU_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        CUDA_OFF.store(false, Ordering::Relaxed);
+        *GPU_COOLDOWN.lock().unwrap() = None;
+        let dir = TempDir::new();
+        let cache = dir.path().join("cache");
+        let ffmpeg = script(
+            dir.path(),
+            "ffmpeg",
+            &format!("head -c {CACHE_BYTES} /dev/zero >'{}' || exit 1\nexec head -c {} /dev/zero", cache.display(), 64 * 36 * 4),
+        );
+        let first = |software: bool| {
+            let tools = Tools { ffprobe: "unused".into(), ffmpeg: ffmpeg.clone(), startup: STARTUP };
+            let (wake, _woken) = async_channel::bounded(1);
+            let request = || DecodeRequest { path: "/x.mp4".into(), probe: Some(probe(CLIP)), start: 0.0, area: (64, 36), software, skip_before: None, tail: false };
+            let decoder = spawn_waiting(&tools, request, wake);
+            let message = decoder.frames.recv_timeout(Duration::from_secs(5)).expect("a message");
+            (matches!(message, Message::Frame(_)), decoder.shared.gpu_broke.load(Ordering::Relaxed))
+        };
+        assert_eq!(first(false), (true, false), "the GPU attempt writes its cache and shows a frame");
+        assert_eq!(std::fs::metadata(&cache).unwrap().len(), CACHE_BYTES);
+        assert_eq!(first(true), (false, false), "without the GPU the small limit stays");
     }
 
     /// Something ffmpeg started keeps the frame pipe open after ffmpeg is
@@ -3899,7 +3943,7 @@ pub mod checks {
     #[cfg(target_os = "linux")]
     pub fn decoders_die_with_their_owner_and_not_before() {
         let pid = std::thread::spawn(|| {
-            let child = prepare_child(&mut Command::new("sleep")).arg("30").spawn().unwrap();
+            let child = prepare_child(&mut Command::new("sleep"), MAX_OUTPUT_BYTES).arg("30").spawn().unwrap();
             child.id()
         })
         .join()
@@ -4210,7 +4254,7 @@ pub mod checks {
     /// more.
     #[cfg(target_os = "linux")]
     pub fn a_cancel_at_the_deadline_launches_nothing() {
-        let mut child = prepare_child(&mut Command::new("sleep")).arg("30").spawn().unwrap();
+        let mut child = prepare_child(&mut Command::new("sleep"), MAX_OUTPUT_BYTES).arg("30").spawn().unwrap();
         let (control, control_rx) = mpsc::channel();
         let past = Some(Instant::now());
         assert!(matches!(exit_or_cancel(&mut child, &control_rx, past, Duration::from_millis(1)), Exit::TimedOut));
