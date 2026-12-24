@@ -39,13 +39,25 @@ export XDG_STATE_HOME=$root/state
 export HERDR_APP_NO_SOUND=1
 
 # The private X display, once started (Weston picks the number).
-if [[ -f $root/display ]]; then export DISPLAY=$(cat "$root/display"); fi
+unset DISPLAY
+if [[ -f $root/display ]]; then
+  DISPLAY=$(cat "$root/display")
+  [[ $DISPLAY =~ ^:[1-9][0-9]*$ ]] || { echo "the sandbox has display $DISPLAY; end it by hand, then remove $root/display" >&2; exit 1; }
+  export DISPLAY
+fi
 
 ours() { { tr '\0' '\n' <"/proc/$1/environ"; } 2>/dev/null | grep -qx "HERDR_APP_HOME=$HERDR_APP_HOME"; }
 
 start_display() {
   mkdir -p "$root"
-  if [[ -f $root/xpid ]] && kill -0 "$(cat "$root/xpid")" 2>/dev/null; then return 0; fi
+  if [[ -f $root/xpid ]] && kill -0 "$(cat "$root/xpid")" 2>/dev/null; then
+    [[ -n ${DISPLAY:-} ]] || { echo "the sandbox is missing $root/display; run scripts/sandbox down first" >&2; exit 1; }
+    return 0
+  fi
+  # Without a live lock an X server takes :0, the person's own display, and replaces its socket.
+  local lock
+  lock=$(tr -d ' \n' 2>/dev/null </tmp/.X0-lock || true)
+  [[ $lock =~ ^[1-9][0-9]*$ ]] && kill -0 "$lock" 2>/dev/null || { echo "sandbox requires a running X display :0 with a live PID in /tmp/.X0-lock so Weston cannot claim :0" >&2; exit 1; }
   rm -f "$root/weston.log" "$root/display"
   weston --backend=headless --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
     --log="$root/weston.log" >/dev/null 2>&1 &
@@ -53,7 +65,8 @@ start_display() {
   for _ in $(seq 50); do
     local d
     d=$(grep -o 'xserver listening on display :[0-9]*' "$root/weston.log" 2>/dev/null | grep -o ':[0-9]*$' || true)
-    if [[ -n $d ]]; then
+    if [[ $d == :0 ]]; then kill "$(cat "$root/xpid")"; echo "Weston took display :0; check /tmp/.X11-unix/X0" >&2; exit 1; fi
+    if [[ $d =~ ^:[1-9][0-9]*$ ]]; then
       echo "$d" >"$root/display"
       export DISPLAY=$d
       return 0
