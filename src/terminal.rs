@@ -168,6 +168,8 @@ struct Grid {
     told_display: Option<DisplayFacts>,
     /// Top-left of the cell grid in window coordinates, from the last paint.
     origin: Point<Pixels>,
+    /// The paint cache changed since the pane cover last read it.
+    rows_dirty: bool,
     buttons_down: Vec<MouseButton>,
     /// Kitty images uploaded for drawing, by (image, generation, source rect).
     images: HashMap<(u32, u64, [u32; 4]), Arc<RenderImage>>,
@@ -359,6 +361,16 @@ impl Grid {
         true
     }
 
+    /// Where the top-left of the cells is when they are painted in `bounds`.
+    fn origin_in(&self, bounds: Bounds<Pixels>, scale: f32) -> Point<Pixels> {
+        let (pad_x, pad_y) = pad();
+        // Rows rarely fill the height exactly: split what's left above and below.
+        let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(self.cell.height) * self.vt.rows as f32).max(0.0);
+        let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+        let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
+        point(snap(origin.x), snap(origin.y))
+    }
+
     fn show_fit(&self) -> bool {
         self.leads == Some(false) && (self.vt.cols, self.vt.rows) != self.fitted
     }
@@ -437,6 +449,7 @@ impl TerminalView {
                 vt_cell: (9, 18),
                 told_display: None,
                 origin: Point::default(),
+                rows_dirty: false,
                 buttons_down: Vec::new(),
                 images: HashMap::new(),
                 hover: None,
@@ -637,6 +650,12 @@ impl TerminalView {
             self.title = shown.into_owned();
             cx.emit(TerminalEvent::TitleChanged);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows_painted(&self) -> (u16, Pixels, Pixels) {
+        let g = self.grid.borrow();
+        (g.vt.rows, g.origin.y, g.cell.height)
     }
 
     #[cfg(test)]
@@ -889,7 +908,7 @@ impl TerminalView {
         }
     }
 
-    fn dropped_from_mod(&mut self, paths: &herdr_shell::DraggedPaths, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn dropped_from_mod(&mut self, paths: &herdr_shell::DraggedPaths, window: &mut Window, cx: &mut Context<Self>) {
         match drag_paths::same_machine(paths, &self.address) {
             Ok(same) => {
                 self.focus.focus(window, cx);
@@ -906,7 +925,7 @@ impl TerminalView {
     /// Files dropped on the terminal: their paths typed in, quoted, as a paste
     /// (agents read a dropped image that way). A terminal on another machine
     /// gets each file copied there first (`hc put`), and its path there.
-    fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if !self.address.contains('/') {
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
             if crate::wsl::active().is_none() {
@@ -1314,6 +1333,31 @@ impl TerminalView {
 
     pub fn text_rows(&self, from: u64, count: u64) -> vt::TextRows {
         self.grid.borrow().vt.text_rows(from, count)
+    }
+
+    /// Read the actual paint cache, including frames held for synchronized output.
+    pub fn cover_rows(&self, force: bool) -> Option<Vec<String>> {
+        let mut g = self.grid.borrow_mut();
+        if !std::mem::take(&mut g.rows_dirty) && !force { return None; }
+        Some(g.painted.iter().map(|row| {
+            // A wide glyph occupies two paint cells, but terminalRows omits its spacer.
+            let mut cells = row.cells.iter();
+            let mut text = String::new();
+            while let Some(c) = cells.next() {
+                text.push_str(if c.text.is_empty() { " " } else { &c.text });
+                if c.wide { cells.next(); }
+            }
+            text.trim_end().to_owned()
+        }).collect())
+    }
+
+    /// How much of the view's `bounds` that copy covers now, from the top. Never while Herdr
+    /// itself shows something over the rows, or someone looks back in the history.
+    pub fn cover_height(&self, free: u16, bounds: Bounds<Pixels>, scale: f32) -> Option<Pixels> {
+        let g = self.grid.borrow();
+        let bar = g.vt.scrollbar();
+        let clear = !self.search_open && self.ended.is_none() && !self.lost && !g.show_fit() && bar.offset + bar.len >= bar.total;
+        (clear && free < g.vt.rows).then(|| g.origin_in(bounds, scale).y + g.cell.height * f32::from(g.vt.rows - free) - bounds.origin.y)
     }
 
     /// History scroll metrics for mods (`panes().scroll`). None on the alternate screen.
@@ -2930,15 +2974,11 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     let mut g = grid.borrow_mut();
     let cell = g.cell;
     let metrics = cell_metrics(window);
-    let (pad_x, pad_y) = pad();
-    // Rows rarely fill the height exactly: split what's left above and below.
-    let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * g.vt.rows as f32).max(0.0);
     let scale = window.scale_factor();
     let frame = frame.unwrap_or_else(|| g.vt.frame());
     let padding = g.padding.as_ref().filter(|_| frame.alt_screen).map(|padding| padding.choice.flatten());
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
-    let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
-    let origin = point(snap(origin.x), snap(origin.y));
+    let origin = g.origin_in(bounds, scale);
     g.origin = origin;
     let held = g.vt.render_hold_deadline().is_some();
     let placements = g.vt.placements_for_paint().to_vec();
@@ -3033,6 +3073,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     if grid.borrow().painted_with != with {
         last.clear();
     }
+    // Scrolling can move retained rows without rebuilding a single drawing.
+    let changed = last.len() != frame.rows.len()
+        || last.iter().zip(&frame.rows).any(|(old, row)| !Rc::ptr_eq(&old.cells, row));
     let painted = keep_rows(last, &frame.rows, cursor, |row, column| row_ops(row, cell, column, window));
 
     let mut selection = Vec::new();
@@ -3140,6 +3183,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     }
     {
         let mut g = grid.borrow_mut();
+        g.rows_dirty |= changed;
         (g.painted, g.painted_with) = (painted, with);
     }
 

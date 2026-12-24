@@ -3663,6 +3663,29 @@ impl ShellRuntime {
             .map(|script| script.clone() as Rc<dyn crate::dock::PanelScript>)
     }
 
+    /// HERDR: identifies the running copy, including replacements by hot reload.
+    pub fn application_id(root: &Entity<crate::ShellRoot>, cx: &App) -> Option<u64> {
+        Some(root.read(cx).application()?.view.read(cx).application_generation()?.id())
+    }
+
+    /// HERDR: a layout decision, deferred until after paint but still on the drawing budget.
+    pub fn ask_rows(root: &Entity<crate::ShellRoot>, method: &str, rows: Vec<String>, window: &mut Window, cx: &mut App) -> Option<f64> {
+        let view = root.read(cx).application()?.view.clone();
+        let script = view.read(cx);
+        let (runtime, policy, object) = (script.runtime(), script.policy(), script.object().clone());
+        let (layout, _) = scope::enter_with_runtime(&runtime, window, cx, ScopePhase::Layout, Some(view.clone()), policy.clone());
+        let answer = runtime.with_js(|ctx| {
+            let instance = object.value.clone().restore(ctx)?;
+            let Some(ask) = instance.get::<_, Option<Function>>(method)? else { return Ok(None) };
+            let answer: Value = ask.call((This(instance), rows))?;
+            Ok(answer.as_number())
+        });
+        drop(layout);
+        let (_task, _) = scope::enter_with_runtime(&runtime, window, cx, ScopePhase::Task, Some(view), policy);
+        scheduler::drain_runtime_jobs(&runtime, window, cx);
+        answer.inspect_err(|error| tracing::error!("error in {method}: {error}")).ok().flatten()
+    }
+
     /// One panel's `serialize()`, or `None` for a panel that has none.
     ///
     /// No scope is opened, and none can be: `Panel::dump` is a read, so there

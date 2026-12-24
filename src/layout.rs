@@ -292,6 +292,9 @@ impl Header {
 pub struct PaneFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<Header>,
+    /// A mod per terminal pane, over all but the lowest rows, as many as it says (`coverPane`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<crate::mods::Instance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
     /// `sm`, `md` or `lg`.

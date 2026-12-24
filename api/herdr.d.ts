@@ -279,6 +279,17 @@ export function terminalRows(terminal: string, from: number, count: number): {
   rows: { cells: { text: string; wide: boolean }[]; wrapped: boolean }[];
 } | null;
 
+/** Ask the pane cover again after the mod's own state changes. A layout's `pane.cover`
+ *  mod gets a copy per terminal pane, told `props().pane` and `props().terminal`.
+ *  Give its root View a method `coverPane(rows: string[]): number | null`. Herdr calls it
+ *  after painting the first screenful and whenever the painted text changes.
+ *  `coverPane` must not call `refreshPaneCover()` or it will keep asking itself. Each string
+ *  is one row without trailing whitespace. Return how many bottom rows to leave free,
+ *  or null to show the whole terminal. A missing method, invalid answer or error covers
+ *  nothing. A new copy or terminal view starts uncovered. The cover takes the mouse
+ *  and hides during search, fit, scrollback or sharing the view with an agent block. */
+export function refreshPaneCover(): void;
+
 /** Zero-based cells. Rows count from the oldest retained history through the active screen.
  *  Output preserves positions until history is pruned or the grid reflows. */
 export interface TerminalCell { row: number; col: number; }

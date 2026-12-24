@@ -1565,15 +1565,10 @@ impl AppWindow {
         if self.shows_tab()
             && let Some(c) = self.model.active_tab()
         {
-            let header = self.pane_frame().and_then(|f| f.style.header.as_ref()).and_then(|h| match &h.content {
-                HeaderContent::Mod { name, props } => Some((name.clone(), props.clone())),
-                HeaderContent::Builtin(_) => None,
-            });
+            let frame = self.pane_frame();
             for n in c.shown().visible_blocks() {
-                if let Some((name, props)) = &header
-                    && n.is_pane()
-                {
-                    mods.push(pane_header_mod(n, name, props));
+                if let Some(frame) = frame {
+                    mods.extend(self.frame_mods(n, frame.style.header.as_ref(), frame.style.cover.as_ref()));
                 }
                 visit(n, &mut terms, &mut mods);
                 if let Some(a) = self.swapped.get(&n.id) {
@@ -1594,13 +1589,31 @@ impl AppWindow {
         (terms, mods)
     }
 
+    /// The mods that a frame puts on this pane: its header, and its cover, which
+    /// belongs to the terminal that the pane shows, so another one starts it anew.
+    fn frame_mods(&self, n: &Node, header: Option<&crate::layout::Header>, cover: Option<&Instance>) -> impl Iterator<Item = (String, Instance)> {
+        let header = header.filter(|_| n.is_pane()).and_then(|h| match &h.content {
+            HeaderContent::Mod { name, props } => Some(pane_mod(n, "frame", name, props, n.terminal())),
+            HeaderContent::Builtin(_) => None,
+        });
+        let shown = self.swapped.get(&n.id).map(String::as_str).or(n.terminal());
+        let cover = cover.filter(|_| n.is_pane() && shown.is_some()).map(|m| pane_mod(n, "cover", &m.name, &m.props, shown));
+        header.into_iter().chain(cover)
+    }
+
     /// Mod slots whose copy may stay alive: every one in the layout (hidden
     /// nodes, inactive stack children, hidden floats), every pane mod of every
     /// tab (zoomed or not shown), and the overlays.
     fn owned_mods(&self) -> HashMap<String, Instance> {
         let mut out = HashMap::new();
         let inst = |name: &String, props: &Value| Instance { name: name.clone(), props: props.clone() };
+        // Hidden slots use the first frame with that part; visible slots take precedence in sync.
+        let (mut header, mut cover) = (None, None);
         for n in self.chrome.walk() {
+            if let Some(Content::Context { pane: Some(frame), .. }) = n.content() {
+                header = header.or(frame.header.as_ref());
+                cover = cover.or(frame.cover.as_ref());
+            }
             if let Some(Content::Mod { name, props }) = n.content() {
                 out.insert(n.id.clone(), inst(name, props));
             }
@@ -1616,29 +1629,13 @@ impl AppWindow {
                 }
             }
         }
-        // The layout's pane header, shown or not (`pane_frame` says what's drawn now).
-        let header = self
-            .chrome
-            .walk()
-            .into_iter()
-            .find_map(|n| match n.content() {
-                Some(Content::Context { pane: Some(f), .. }) => f.header.as_ref(),
-                _ => None,
-            })
-            .and_then(|h| match &h.content {
-                HeaderContent::Mod { name, props } => Some((name.clone(), props.clone())),
-                HeaderContent::Builtin(_) => None,
-            });
         for c in self.model.tabs() {
             for n in c.root.walk() {
                 if let Some(Content::Mod { name, props }) = n.content() {
                     out.insert(n.id.clone(), inst(name, props));
                 }
-                if let Some((name, props)) = &header
-                    && n.is_pane()
-                {
-                    let (slot, i) = pane_header_mod(n, name, props);
-                    out.insert(slot, i);
+                if header.is_some() || cover.is_some() {
+                    out.extend(self.frame_mods(n, header, cover));
                 }
             }
         }
@@ -1900,11 +1897,13 @@ impl AppWindow {
         // inactive stack child, a hidden column, a pane in another tab), so it
         // keeps its place; only shown slots start a copy. Gone or changed: dropped.
         let owned = self.owned_mods();
-        let gone: Vec<_> = self.copies.iter().filter(|(slot, copy)| owned.get(*slot).is_none_or(|inst| *inst != copy.inst)).map(|(slot, _)| slot.clone()).collect();
+        let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
+        let gone: Vec<_> = self.copies.iter().filter(|(slot, copy)| {
+            want.get(*slot).or_else(|| owned.get(*slot)).is_none_or(|inst| *inst != copy.inst)
+        }).map(|(slot, _)| slot.clone()).collect();
         for slot in gone {
             self.remove_copy(&slot, window, cx);
         }
-        let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
         for (slot, inst) in want {
             if !self.copies.contains_key(&slot) {
                 let copy = self.load(inst, window, cx);
@@ -5285,7 +5284,7 @@ impl AppWindow {
             }
         };
         el = shadow(el, f.shadow.as_deref());
-        let mut body = div().flex_1().min_h_0().flex().relative().child(inner);
+        let mut body = div().flex_1().min_h_0().flex().relative().child(inner).children(self.pane_cover(n, f, cx));
         // No listeners, so no hitbox: clicks still reach the terminal below.
         // Use the terminal's opaque theme color even for transparent layouts.
         let veil_layer = |v| div().absolute().inset_0().bg(crate::terminal::hsla(crate::vt::theme().bg).opacity(v));
@@ -5335,6 +5334,69 @@ impl AppWindow {
             return finish(el.child(body).child(head));
         }
         finish(if h.bottom() { el.child(body).child(head) } else { el.child(head).child(body) })
+    }
+
+    /// The frame's cover over a terminal, as high as its mod asked for. It is measured after the
+    /// terminal fitted its rows to the same bounds. Without height it still lives, to say so.
+    fn pane_cover(&self, n: &Node, frame: &PaneFrame, cx: &mut Context<Self>) -> Option<AnyElement> {
+        frame.cover.as_ref()?;
+        let slot = format!("{}#cover", n.id);
+        let copy = self.copies.get(&slot)?;
+        let root = copy.root.clone()?;
+        let state = mods::pane_cover(copy.id)?;
+        // With an agent block that shows the same view, the rows can be of its size.
+        let agent = self.agent_block().and_then(|block| self.agent_view(&block, &self.shown_agent()?));
+        let view = self.pane_term(&n.id).filter(|term| agent.is_none_or(|agent| agent.view != term.view))?.view.clone();
+        let owner = (view.entity_id(), ShellRuntime::application_id(&root, cx)?);
+        if state.borrow().owner != Some(owner) {
+            *state.borrow_mut() = mods::PaneCover { owner: Some(owner), ask: true, ..Default::default() };
+        }
+        let (files, paths) = (view.clone(), view.clone());
+        let id = n.id.clone();
+        let cover = div().size_full().overflow_hidden().occlude()
+            // Select before dispatch so a control in the mod can take focus afterwards.
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                this.terminal_pressed(&id, cx);
+                if let Some(focus) = this.pane_focus(&id, cx) { focus.focus(window, cx); }
+            }))
+            // What is dropped on it is for the terminal, as without it.
+            .on_drop(move |dropped: &gpui::ExternalPaths, _, cx| files.update(cx, |view, cx| view.dropped(dropped.paths().to_vec(), cx)))
+            .on_drop(move |dropped: &herdr_shell::DraggedPaths, window, cx| paths.update(cx, |view, cx| view.dropped_from_mod(dropped, window, cx)))
+            .child(self.render_slot(&slot, cx));
+        let app = cx.weak_entity();
+        Some(canvas(
+            move |bounds, window, cx| {
+                let height = state.borrow().free.and_then(|free| view.read(cx).cover_height(free, bounds, window.scale_factor())).unwrap_or_default();
+                let mut cover = cover.into_any_element();
+                let focused = cover.prepaint_as_root(bounds.origin, gpui::size(bounds.size.width, height).map(gpui::AvailableSpace::Definite), window, cx);
+                // At zero height the mod still observes state changes, but its controls are invisible.
+                if height <= px(0.) && let Some(input) = focused {
+                    window.defer(cx, move |window, cx| {
+                        if input.is_focused(window) {
+                            let _ = app.update(cx, |this, cx| this.restore_focus(window, cx));
+                        }
+                    });
+                }
+                (cover, state, view)
+            },
+            move |_, (mut cover, state, view), window, cx| {
+                cover.paint(window, cx);
+                let mut s = state.borrow_mut();
+                let Some(rows) = view.read(cx).cover_rows(s.ask) else { return };
+                if !std::mem::take(&mut s.ask) && rows == s.rows { return; }
+                s.rows = rows.clone();
+                drop(s);
+                // The terminal has painted. Leave the frame before calling into JS.
+                window.defer(cx, move |window, cx| {
+                    if state.borrow().owner != Some(owner) || ShellRuntime::application_id(&root, cx) != Some(owner.1) { return; }
+                    let free = ShellRuntime::ask_rows(&root, "coverPane", rows, window, cx)
+                        .filter(|n| n.fract() == 0. && (0.0..=u16::MAX as f64).contains(n)).map(|n| n as u16);
+                    if std::mem::replace(&mut state.borrow_mut().free, free) != free {
+                        window.refresh();
+                    }
+                });
+            },
+        ).absolute().inset_0().into_any_element())
     }
 
     /// How much a frame's `veil` fades this pane: the shown tab's panes but
@@ -5429,6 +5491,20 @@ impl AppWindow {
         }
     }
 
+    fn terminal_pressed(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
+        if self.focused_pane.as_deref() != Some(id)
+            && (self.model.tab_of(id).is_some() || terminal_block(self.shown_chrome(), Some(id)).is_some())
+        {
+            self.model.focus_pane(id);
+            self.focused_pane = Some(id.to_owned());
+            self.synced_model_pane = self.model.focused_pane();
+            self.publish(cx);
+            self.save();
+            cx.notify();
+        }
+    }
+
     fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
             Content::Terminal { .. } => match self.pane_term(&n.id) {
@@ -5436,19 +5512,7 @@ impl AppWindow {
                     let id = n.id.clone();
                     div()
                         .size_full()
-                        .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                            // Overlay terminals keep their own focus; chrome blocks share the pane focus API.
-                            if this.focused_pane.as_deref() != Some(id.as_str())
-                                && (this.model.tab_of(&id).is_some() || terminal_block(this.shown_chrome(), Some(&id)).is_some())
-                            {
-                                this.model.focus_pane(&id);
-                                this.focused_pane = Some(id.clone());
-                                this.synced_model_pane = this.model.focused_pane();
-                                this.publish(cx);
-                                this.save();
-                                cx.notify();
-                            }
-                        }))
+                        .on_any_mouse_down(cx.listener(move |this, _, _, cx| this.terminal_pressed(&id, cx)))
                         .child(shown_terminal(&t.view, cx))
                         .into_any_element()
                 }
@@ -6270,12 +6334,12 @@ fn float_mod(id: &str, name: &str, props: &Value) -> (String, Instance) {
     (floats::slot(id), Instance { name: name.to_owned(), props })
 }
 
-/// A pane header's slot and copy, told which pane it sits on (a mod pane has no terminal).
-fn pane_header_mod(n: &Node, name: &str, props: &Value) -> (String, Instance) {
+/// The slot and copy of a pane's header or cover, told which pane it sits on (a mod pane has no terminal).
+fn pane_mod(n: &Node, part: &str, name: &str, props: &Value, terminal: Option<&str>) -> (String, Instance) {
     let mut props = if props.is_object() { props.clone() } else { json!({}) };
     props["pane"] = json!(n.id);
-    props["terminal"] = json!(n.terminal());
-    (format!("{}#frame", n.id), Instance { name: name.to_owned(), props })
+    props["terminal"] = json!(terminal);
+    (format!("{}#{part}", n.id), Instance { name: name.to_owned(), props })
 }
 
 /// Every node shown on screen (hidden ones and inactive stack children skipped).
@@ -9495,6 +9559,334 @@ export default class Probe extends View {
             let focused = crate::mods::shared("probe.focused").unwrap();
             assert_eq!(focused["selection"]["end"], json!({"row": 0, "col": col}), "{slot}: {focused}");
         }
+    }
+
+    #[test]
+    fn a_pane_cover_belongs_to_the_terminal_that_the_pane_shows() {
+        in_own_process("pane_cover_host_bridge");
+    }
+
+    #[gpui::test]
+    fn pane_cover_host_bridge(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point, px, size};
+        use serde_json::json;
+        if !running_alone("pane_cover_host_bridge") {
+            return;
+        }
+        // Tells what it is told, and draws for all of that, as a careless mod would.
+        let probe = r#"import { View, div } from "gpui-kit";
+import { refreshPaneCover, nextCommand, props, setShared } from "herdr";
+import { Input, InputState } from "gpui-base";
+
+export default class Probe extends View {
+  init(_, cx) {
+    this.clicks = this.wakes = 0;
+    this.free = null;
+    this.input = InputState.new({value: ""});
+    this.input.on("change", () => setShared("typed", this.input.value()));
+    cx.spawn(async cx => {
+      for (;;) {
+        const row = await new Promise(resolve => { this.resume = resolve; });
+        cx.notify();
+        setShared("resumed", row);
+      }
+    });
+    cx.spawn(async () => {
+      for (;;) {
+        const command = await nextCommand();
+        if (props().header) {
+          if (command === "header") { refreshPaneCover(); setShared("tried", true); }
+        } else if (command === "focus-pa") {
+          if (props().pane === "pa") this.input.focus();
+        } else if (command !== "header") {
+          this.free = command;
+          refreshPaneCover();
+        }
+      }
+    });
+  }
+  coverPane(rows) {
+    if (props().header) { setShared("stole", true); return null; }
+    if (this.free === "quiet") { this.resume(rows[0]); return 4; }
+    if (this.free === "slow") {
+      const end = Date.now() + 200;
+      while (Date.now() < end) {}
+      return 4;
+    }
+    setShared("cover.rows", { terminal: props().terminal, wakes: ++this.wakes, first: rows[0], last: rows.at(-1), count: rows.length });
+    if (this.free === "throw") throw Error("bad answer");
+    if (this.free === "string") return "4";
+    return this.free === null || this.free === "none" ? null : Number(this.free);
+  }
+  render() {
+    const down = () => setShared("cover.clicks", ++this.clicks);
+    return div().id("over").size_full().on_mouse_down("left", down).on_mouse_down("middle", down).on_mouse_down("right", down)
+      .when(!props().header, d => d.child(Input.new(this.input).w(120).h(30)));
+  }
+}
+"#;
+        let (view, cx) = open_window(cx, "cover-probe", probe, json!({
+            "id": "root", "type": "row", "children": [
+                {"id": "off", "type": "block", "hidden": true, "content": {"tab": "active", "pane": {"lone": true}}},
+                {"id": "other-frame", "type": "block", "hidden": true, "content": {"tab": "active", "pane": {
+                    "header": {"height": 30, "content": {"mod": "cover-probe", "props": {"hidden": true}}}}}},
+                {"id": "main", "type": "block", "content": {"tab": "active", "pane": {
+                    "lone": true, "border": {"width": 1, "color": "border"},
+                    "header": {"height": 30, "content": {"mod": "cover-probe", "props": {"header": true}}},
+                    "cover": {"mod": "cover-probe"}}}},
+                // The same view a second time, elsewhere and of another size.
+                {"id": "agent", "type": "block", "size": {"px": 200}, "hidden": true, "content": {"agent": "focused"}}
+            ], "floating": [{"id":"float", "peek":8, "content":{"terminal":"t1"}}]
+        }));
+        cx.simulate_resize(size(px(900.), px(600.)));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+            for t in ["t1", "t2"] {
+                this.live.insert(t.into(), json!({"address": t}));
+            }
+            this.sync(window, cx);
+        }));
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..4 {
+                cx.executor().advance_clock(std::time::Duration::from_millis(40));
+                cx.run_until_parked();
+                // There is no core here, which Herdr would say over the terminal.
+                view.update(cx, |this, cx| this.terms.values().for_each(|term| term.view.update(cx, |term, _| (term.lost, term.ended) = (false, None))));
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+        };
+        let told = |key: &str| crate::mods::shared(key).unwrap_or(json!(null));
+        let wakes = || told("cover.rows")["wakes"].as_u64().unwrap();
+        let ask = |cx: &mut gpui::VisualTestContext, what: &str| {
+            assert!(crate::mods::send_command("cover-probe", what));
+            settle(cx);
+        };
+        let term = |cx: &mut gpui::VisualTestContext, slot: &str| view.update(cx, |this, _| this.terms[slot].view.clone());
+        let output = |cx: &mut gpui::VisualTestContext, slot: &str, bytes: &[u8]| {
+            term(cx, slot).update(cx, |term, cx| term.ingest_test_output(bytes, cx));
+            settle(cx);
+        };
+        // How far down the cover takes a click, in the middle of the pane.
+        let reach = |cx: &mut gpui::VisualTestContext| {
+            let bottom = f32::from(cx.update(|window, _| window.viewport_size().height));
+            (50..bottom as u32).take_while(|&y| {
+                let before = told("cover.clicks");
+                cx.simulate_mouse_down(point(px(300.), px(y as f32 + 0.5)), MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_up(point(px(300.), px(y as f32 + 0.5)), MouseButton::Left, Modifiers::default());
+                told("cover.clicks") != before
+            }).count() as f32
+        };
+        let rows_top = |cx: &mut gpui::VisualTestContext, slot: &str, free: u16| {
+            term(cx, slot).read_with(cx, |term, _| {
+                let (rows, top, height) = term.rows_painted();
+                // A click at exactly the lower edge misses (half pixels at non-default zoom).
+                (f32::from(top) + f32::from(height) * f32::from(rows - free) - 50.5).ceil()
+            })
+        };
+
+        settle(cx);
+        let ids = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| ["pa#frame", "pa#cover"].map(|s| this.copies[s].id));
+        let first = ids(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let owned = this.owned_mods();
+            assert_eq!(owned["pa#frame"].props["hidden"], true);
+            assert_eq!(owned["pa#cover"].name, "cover-probe");
+            this.sync(window, cx);
+        }));
+        assert_eq!(ids(cx), first, "a hidden frame without mods cannot evict visible copies");
+        assert_eq!(told("cover.rows")["terminal"], "t1");
+        assert_eq!(reach(cx), 0., "nothing is covered at first");
+        ask(cx, "4");
+        assert_eq!(reach(cx), rows_top(cx, "pa", 4), "exactly to the row");
+        for button in [MouseButton::Middle, MouseButton::Right] {
+            let before = told("cover.clicks").as_u64().unwrap();
+            cx.simulate_mouse_down(point(px(300.), px(200.)), button, Modifiers::default());
+            assert_eq!(told("cover.clicks"), before + 1, "{button:?}");
+        }
+
+        let before = wakes();
+        ask(cx, "header");
+        assert_eq!((told("tried"), told("stole"), wakes()), (json!(true), json!(null), before));
+        assert_eq!(reach(cx), rows_top(cx, "pa", 4));
+        let float = term(cx, "float:float");
+        cx.update(|window, cx| float.update(cx, |t, cx| t.focus_handle().focus(window, cx)));
+        output(cx, "float:float", b"other");
+        assert_eq!(wakes(), before, "focus in another view does not change the cover's rows");
+        output(cx, "pa", b"text");
+        assert_eq!((wakes(), told("cover.rows")["first"].as_str()), (before + 1, Some("text")), "one change, one wake, though it draws");
+        output(cx, "pa", b"\r\x1b[31mtext");
+        output(cx, "pa", b"\x1b]0;title\x07");
+        cx.update(|window, _| window.refresh());
+        settle(cx);
+        assert_eq!(wakes(), before + 1, "painted again, but the same");
+
+        output(cx, "pa", b"\rbefore\x1b[?2026h\r\x1b[Kafter");
+        assert_eq!(told("cover.rows")["first"], "before");
+        output(cx, "pa", b"\x1b[?2026l");
+        assert_eq!(told("cover.rows")["first"], "after");
+        cx.simulate_resize(size(px(700.), px(2800.)));
+        settle(cx);
+        output(cx, "pa", b"\x1b[999;1Hbottom");
+        assert!(told("cover.rows")["count"].as_u64().unwrap() > 128);
+        assert_eq!(told("cover.rows")["last"], "bottom");
+        output(cx, "pa", b"\x1b[2;1H\x1b[Knext row");
+        output(cx, "pa", b"\x1b[S");
+        assert_eq!(told("cover.rows")["first"], "next row", "a reused drawing moved to the first row");
+        assert_eq!(told("cover.rows")["last"], "", "scrolling cleared the bottom row");
+        cx.simulate_resize(size(px(900.), px(600.)));
+        settle(cx);
+
+        ask(cx, "quiet");
+        output(cx, "pa", b"\x1b[H\x1b[Kpromise");
+        assert_eq!(told("resumed"), "promise", "a continuation needs no other JS entry point");
+        ask(cx, "slow");
+        assert_eq!(reach(cx), 0., "the drawing budget interrupts a 200 ms answer");
+        ask(cx, "4");
+        output(cx, "pa", "\x1b[H\x1b[K日本 ok".as_bytes());
+        assert_eq!(told("cover.rows")["first"], "日本 ok");
+        assert!(reach(cx) > 0., "a timeout doesn't disable later answers");
+
+        let keyboard = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.read(cx).terms["pa"].focus.is_focused(window));
+        cx.simulate_click(point(px(60.), px(46.)), Modifiers::default());
+        assert!(!keyboard(cx));
+        // Two paintings of one view may not wake each other.
+        view.update(cx, |this, _| {
+            this.agent = Some("t1".into());
+            this.chrome.find_mut("agent").unwrap().hidden = false;
+        });
+        cx.update(|window, cx| view.update(cx, |this, cx| { this.sync(window, cx); cx.notify(); }));
+        settle(cx);
+        assert!(view.read_with(cx, |this, _| this.agent_view("agent", "t1").is_some_and(|shown| shown.view == this.terms["pa"].view)));
+        assert!(keyboard(cx), "removing the focused cover restores the terminal");
+        let shared = wakes();
+        settle(cx);
+        settle(cx);
+        assert_eq!((wakes(), reach(cx)), (shared, 0.), "the same terminal in an agent block too");
+        view.update(cx, |this, _| this.chrome.find_mut("agent").unwrap().hidden = true);
+        cx.update(|window, cx| view.update(cx, |this, cx| { this.sync(window, cx); cx.notify(); }));
+
+        cx.simulate_resize(size(px(700.), px(433.)));
+        settle(cx);
+        assert_eq!(reach(cx), rows_top(cx, "pa", 4), "placed anew with the rows");
+        assert_eq!(told("cover.rows")["count"], term(cx, "pa").read_with(cx, |term, _| term.rows_painted().0));
+
+        cx.update(|window, cx| view.read(cx).terms["pa"].view.clone().update(cx, |term, cx| term.open_search(window, cx)));
+        settle(cx);
+        assert_eq!(reach(cx), 0., "not under the find bar");
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(reach(cx) > 0.);
+        output(cx, "pa", "line\r\n".repeat(200).as_bytes());
+        term(cx, "pa").update(cx, |term, cx| term.scroll_history(crate::terminal::ScrollTarget::Lines(-5), cx));
+        settle(cx);
+        assert_eq!(reach(cx), 0., "not while someone looks back");
+        term(cx, "pa").update(cx, |term, cx| term.scroll_history(crate::terminal::ScrollTarget::Lines(5), cx));
+        settle(cx);
+        assert!(reach(cx) > 0.);
+
+        // Another terminal in the pane has a cover of its own, which begins with none.
+        cx.update(|window, cx| view.update(cx, |this, cx| this.run("terminal.show", json!({"pane": "pa", "terminal": "t2"}), window, cx)));
+        settle(cx);
+        assert_eq!((told("cover.rows")["terminal"].as_str(), reach(cx)), (Some("t2"), 0.));
+        ask(cx, "7");
+        cx.simulate_resize(size(px(800.), px(520.)));
+        settle(cx);
+        assert_eq!(reach(cx), rows_top(cx, "pa#swap", 7));
+        let before = wakes();
+        output(cx, "pa", b"hidden");
+        assert_eq!(wakes(), before, "the hidden one says nothing");
+        let old = term(cx, "pa#swap").downgrade();
+        for tab in ["b", "a"] {
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                if tab == "b" {
+                    this.model.add_tab("s1", crate::model::Tab::new("b", "b", "pb", "t3"));
+                    this.live.insert("t3".into(), json!({"address":"t3"}));
+                }
+                this.model.select_tab(tab);
+                this.sync(window, cx);
+            }));
+            settle(cx);
+        }
+        assert!(old.upgrade().is_none());
+        assert_eq!(told("cover.rows")["terminal"], "t2");
+        output(cx, "pa#swap", b"back");
+        assert_eq!(told("cover.rows")["first"], "back");
+        assert_eq!(reach(cx), rows_top(cx, "pa#swap", 7));
+        cx.update(|window, cx| view.update(cx, |this, cx| this.run("terminal.show", json!({"pane": "pa"}), window, cx)));
+        settle(cx);
+        assert_eq!((told("cover.rows")["terminal"].as_str(), reach(cx)), (Some("t1"), 0.));
+
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.split("pa", crate::layout::Axis::Row, "other", "t2"));
+            this.sync(window, cx);
+        }));
+        ask(cx, "4");
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            cx.update(|window, cx| view.update(cx, |this, cx| this.run("pane.focus", json!({"pane":"other"}), window, cx)));
+            settle(cx);
+            assert!(!keyboard(cx));
+            let at = point(px(100.), px(200.));
+            cx.simulate_mouse_down(at, button, Modifiers::default());
+            cx.simulate_mouse_up(at, button, Modifiers::default());
+            assert_eq!(view.read_with(cx, |this, _| this.model.focused_pane()).as_deref(), Some("pa"));
+            assert!(keyboard(cx), "{button:?}");
+        }
+        cx.simulate_click(point(px(60.), px(46.)), Modifiers::default());
+        cx.simulate_input("a");
+        settle(cx);
+        assert_eq!(told("typed"), "a", "the cover input can take focus");
+        ask(cx, "none");
+        assert!(keyboard(cx), "an invisible input must release focus");
+        cx.update(|window, cx| view.update(cx, |this, cx| this.run("pane.focus", json!({"pane":"other"}), window, cx)));
+        settle(cx);
+        ask(cx, "focus-pa");
+        cx.update(|window, cx| {
+            let this = view.read(cx);
+            assert_eq!(this.model.focused_pane().as_deref(), Some("other"));
+            assert!(this.terms["other"].focus.is_focused(window), "a hidden cover cannot redirect typing to its own pane");
+        });
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.remove_pane("other");
+            this.sync(window, cx);
+        }));
+        settle(cx);
+        for invalid in ["none", "string", "throw"] {
+            ask(cx, "4");
+            assert!(reach(cx) > 0.);
+            ask(cx, invalid);
+            assert_eq!(reach(cx), 0., "{invalid}");
+        }
+        ask(cx, "4");
+        cx.update(|window, cx| view.update(cx, |this, cx| this.run("app.zoom_in", json!({}), window, cx)));
+        settle(cx);
+        assert_eq!(reach(cx), rows_top(cx, "pa", 4));
+        let reload = |cx: &mut gpui::VisualTestContext, source: &str| {
+            let path = "mods/cover-probe/main.js";
+            std::fs::write(crate::mods::app_dir().join(path), source).unwrap();
+            cx.update(|window, cx| view.update(cx, |this, cx| this.files_changed(vec![path.into()], window, cx)));
+            settle(cx);
+        };
+        reload(cx, "export default ???");
+        assert_eq!(reach(cx), rows_top(cx, "pa", 4), "failed reload keeps the old cover");
+        let before = wakes();
+        output(cx, "pa", b"more");
+        assert_eq!(wakes(), before + 1);
+        reload(cx, r#"import { View, div } from 'gpui-kit'; import { props, setShared } from 'herdr';
+            export default class Replacement extends View {
+              init() { if (!props().header) setShared('loaded', true); }
+              render() { return div().size_full().on_mouse_down('left', () => setShared('cover.clicks', 'new')); }
+            }"#);
+        assert_eq!(told("loaded"), true);
+        assert_eq!(reach(cx), 0., "a replacement without a cover method inherits no height");
+        let weak = term(cx, "pa").downgrade();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.remove_pane("pa");
+            this.live.remove("t1");
+            this.sync(window, cx);
+            assert!(!this.copies.contains_key("pa#cover"));
+        }));
+        settle(cx);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
