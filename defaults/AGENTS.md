@@ -603,6 +603,10 @@ The tab block says how each pane of the shown tab is wrapped:
   drawn over the terminal so the terminal never resizes. The shipped `pane`
   mod keeps its divider on the terminal-facing edge and reads the frame
   position from `layout()`.
+- `cover`: `{ "mod": "name", "props": {} }`, a mod over each terminal pane, below the
+  header. Herdr calls the root View's `coverPane(rows)` when the painted text changes.
+  Return the number of bottom rows to leave free, or null for no cover. Call
+  `refreshPaneCover()` when your own state changes. See `herdr.d.ts`.
 - `lone: true` frames a tab's only pane too (default: only when split).
   Set `"focus_lone": false` in the pane frame to keep the regular border
   when the tab has one pane or a pane is zoomed. The header and the rest

@@ -113,6 +113,7 @@ import {
   setAgentOrder,
   terminals,
   terminalRows,
+  refreshPaneCover,
   focused,
   layout,
   layoutOptions,
@@ -441,6 +442,7 @@ export default class KitchenSink extends View {
     setAgentOrder(["t1"]);
     void terminals();
     void terminalRows("t1", 0, 5);
+    refreshPaneCover();
     void focused();
     void layout();
     void layoutOptions();

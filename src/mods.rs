@@ -888,16 +888,35 @@ pub fn publish_focused(mut v: Value) -> bool {
 }
 
 #[derive(Default)]
-struct LiveReads(HashMap<&'static str, u64>);
+struct LiveReads {
+    revisions: HashMap<&'static str, u64>,
+    cover: Option<Rc<RefCell<PaneCover>>>,
+}
+
+/// Allocated only for the copy in the frame's cover slot. A reload keeps the copy but changes the application.
+#[derive(Default)]
+pub struct PaneCover {
+    pub owner: Option<(gpui::EntityId, u64)>,
+    pub rows: Vec<String>,
+    pub free: Option<u16>,
+    pub ask: bool,
+}
+
+pub fn pane_cover(copy: u64) -> Option<Rc<RefCell<PaneCover>>> {
+    LIVE_READS.with_borrow(|copies| {
+        let reads = copies.get(&copy)?.upgrade()?;
+        Some(reads.borrow_mut().cover.get_or_insert_default().clone())
+    })
+}
 
 impl LiveReads {
     fn record(&mut self, key: &'static str, revisions: &HashMap<&'static str, u64>) {
-        self.0.entry(key).or_insert_with(|| revisions.get(key).copied().unwrap_or(0));
+        self.revisions.entry(key).or_insert_with(|| revisions.get(key).copied().unwrap_or(0));
     }
 
     fn changed(&mut self, revisions: &HashMap<&'static str, u64>) -> bool {
         let mut changed = false;
-        for (key, seen) in &mut self.0 {
+        for (key, seen) in &mut self.revisions {
             let revision = revisions.get(key).copied().unwrap_or(0);
             changed |= *seen != revision;
             *seen = revision;
@@ -1025,9 +1044,11 @@ pub fn new_overlay_id() -> String {
 }
 
 /// One loaded copy of a mod: which folder, with which props.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct Instance {
+    #[serde(rename = "mod")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub props: Value,
 }
 
@@ -1357,6 +1378,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         copies.insert(copy, Rc::downgrade(&reads));
     });
     let props = inst.props.clone();
+    let cover = reads.clone();
     let feedback_frame = inst.name == "frame-feedback";
     let settings_frame = inst.name == "frame-settings";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
@@ -1544,6 +1566,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         })
         .function("terminals", reader(reads.clone(), "terminals", |s| &s.terminals))
         .function("terminalRows", terminal_rows)
+        .function("refreshPaneCover", move |_| {
+            if let Some(state) = &cover.borrow().cover {
+                state.borrow_mut().ask = true;
+                herdr_shell::with_current(|window, _| window.refresh());
+            }
+            Ok(HostValue::Null)
+        })
         .function("focused", reader(reads.clone(), "focused", |s| &s.focused))
         .function("layout", reader(reads.clone(), "layout", |s| &s.layout))
         .function("layoutOptions", reader(reads.clone(), "layoutOptions", |s| &s.layout_options))

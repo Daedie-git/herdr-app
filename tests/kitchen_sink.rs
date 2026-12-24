@@ -231,6 +231,7 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
             }]),
         ),
         ("terminalRows", json!({ "total": 1, "from": 0, "rows": ["ready"] })),
+        ("refreshPaneCover", Value::Null),
         (
             "focused",
             json!({

@@ -171,6 +171,8 @@ those files or the generated guide. The app rewrites them on start.
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad
   scrolling, including mouse reports. Set them in settings.json or the
   layout's look; the layout wins.
+- `pane.cover` puts a mod over each framed terminal pane. See `coverPane(rows)`
+  and `refreshPaneCover()` in `herdr.d.ts`.
 - Layout containers can round their corners with `corners` and square pane
   frames follow the curve. See the installed guide for the four radii,
   outside color and when the corners stay square.

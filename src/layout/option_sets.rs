@@ -368,7 +368,12 @@ impl Node {
                         Content::Context {
                             pane: Some(pane), ..
                         },
-                } => pane.header.as_ref(),
+                } => {
+                    if let Some(cover) = &pane.cover {
+                        result.push(Dependency { path: path.clone(), name: &cover.name, optional: false, float: None });
+                    }
+                    pane.header.as_ref()
+                }
                 Kind::Stack { header, .. } => header.as_ref(),
                 _ => None,
             };
