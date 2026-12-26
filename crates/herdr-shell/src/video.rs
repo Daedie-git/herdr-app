@@ -367,11 +367,19 @@ fn gpu_scale(probe: &Probe, size: (u32, u32), format: &str) -> String {
     let size = if probe.quarter_turn { (size.1, size.0) } else { size };
     let (mut w, mut h) = (probe.width, probe.height);
     let mut steps = Vec::new();
-    while w / 2 >= size.0 && h / 2 >= size.1 && (w / 2, h / 2) != size {
-        (w, h) = ((w / 2) & !1, (h / 2) & !1);
+    // ffmpeg 9.0.1's scale_cuda can silently produce green frames when only
+    // one side changes. Leave both sides to resize after rounding the halves
+    // to even pixels. If the source already matches on one side, nearest works.
+    loop {
+        let half = ((w / 2) & !1, (h / 2) & !1);
+        if half.0 <= size.0 || half.1 <= size.1 {
+            break;
+        }
+        (w, h) = half;
         steps.push(format!("scale_cuda={w}:{h}:format={format}"));
     }
-    steps.push(format!("scale_cuda={}:{}:format={format}", size.0, size.1));
+    let interpolation = if (w == size.0) != (h == size.1) { ":interp_algo=nearest" } else { "" };
+    steps.push(format!("scale_cuda={}:{}:format={format}{interpolation}", size.0, size.1));
     steps.join(",")
 }
 
@@ -3642,6 +3650,16 @@ pub mod checks {
         assert_eq!(gpu_scale(&p, (640, 360), "nv12"), "scale_cuda=1920:1080:format=nv12,scale_cuda=960:540:format=nv12,scale_cuda=640:360:format=nv12");
         assert_eq!(gpu_scale(&probe(CLIP), (1280, 720), "nv12"), "scale_cuda=1280:720:format=nv12");
         assert_eq!(gpu_scale(&probe(CLIP), (640, 360), "nv12"), "scale_cuda=640:360:format=nv12");
+
+        let mut wide = probe(CLIP);
+        (wide.width, wide.height) = (3416, 828);
+        assert_eq!(gpu_scale(&wide, (420, 102), "nv12"), "scale_cuda=1708:414:format=nv12,scale_cuda=854:206:format=nv12,scale_cuda=420:102:format=nv12");
+        assert_eq!(gpu_scale(&wide, (1708, 412), "nv12"), "scale_cuda=1708:412:format=nv12");
+        assert_eq!(gpu_scale(&wide, (3416, 828), "nv12"), "scale_cuda=3416:828:format=nv12");
+        assert_eq!(gpu_scale(&wide, (3414, 828), "nv12"), "scale_cuda=3414:828:format=nv12:interp_algo=nearest");
+        wide.quarter_turn = true;
+        assert_eq!(gpu_scale(&wide, (826, 3416), "yuv444p"), "scale_cuda=3416:826:format=yuv444p:interp_algo=nearest");
+
         let args: Vec<String> = ffmpeg_args(Path::new("/v/a.mp4"), &p, 1.5, (1280, 720), 60.0, Decode::Gpu)
             .into_iter()
             .map(|a| a.into_string().unwrap())
