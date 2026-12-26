@@ -367,9 +367,9 @@ fn gpu_scale(probe: &Probe, size: (u32, u32), format: &str) -> String {
     let size = if probe.quarter_turn { (size.1, size.0) } else { size };
     let (mut w, mut h) = (probe.width, probe.height);
     let mut steps = Vec::new();
-    // ffmpeg 9.0.1's scale_cuda can silently produce green frames when only
-    // one side changes. Leave both sides to resize after rounding the halves
-    // to even pixels. If the source already matches on one side, nearest works.
+    // In ffmpeg 9.0.1 and 9.0.2, scale_cuda can silently produce green frames
+    // when only one side shrinks and the other stays fixed. Leave both sides
+    // to resize after rounding, using nearest only for unavoidable one-sided shrinks.
     loop {
         let half = ((w / 2) & !1, (h / 2) & !1);
         if half.0 <= size.0 || half.1 <= size.1 {
@@ -378,7 +378,8 @@ fn gpu_scale(probe: &Probe, size: (u32, u32), format: &str) -> String {
         (w, h) = half;
         steps.push(format!("scale_cuda={w}:{h}:format={format}"));
     }
-    let interpolation = if (w == size.0) != (h == size.1) { ":interp_algo=nearest" } else { "" };
+    let shrink_one_side = (w == size.0 && size.1 < h) || (h == size.1 && size.0 < w);
+    let interpolation = if shrink_one_side { ":interp_algo=nearest" } else { "" };
     steps.push(format!("scale_cuda={}:{}:format={format}{interpolation}", size.0, size.1));
     steps.join(",")
 }
@@ -3650,6 +3651,12 @@ pub mod checks {
         assert_eq!(gpu_scale(&p, (640, 360), "nv12"), "scale_cuda=1920:1080:format=nv12,scale_cuda=960:540:format=nv12,scale_cuda=640:360:format=nv12");
         assert_eq!(gpu_scale(&probe(CLIP), (1280, 720), "nv12"), "scale_cuda=1280:720:format=nv12");
         assert_eq!(gpu_scale(&probe(CLIP), (640, 360), "nv12"), "scale_cuda=640:360:format=nv12");
+
+        let mut anamorphic = probe(CLIP);
+        (anamorphic.width, anamorphic.height, anamorphic.sar) = (1440, 1080, (4, 3));
+        let scale = |area| gpu_scale(&anamorphic, anamorphic.output_size(area).unwrap(), "nv12");
+        assert_eq!(scale((1920, 1080)), "scale_cuda=1920:1080:format=nv12");
+        assert_eq!(scale((1440, 810)), "scale_cuda=1440:810:format=nv12:interp_algo=nearest");
 
         let mut wide = probe(CLIP);
         (wide.width, wide.height) = (3416, 828);
