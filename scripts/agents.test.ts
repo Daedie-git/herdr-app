@@ -340,9 +340,30 @@ for (const sort of ["priority", "grouped"]) test(`${sort}: Pi's run list hides s
   expect(after.texts.get("ag-" + root)).not.toMatch(/!|Needs you/);
 });
 
+const sidebar = (await readFile(new URL("../defaults/mods/sheet-side/agents.js", import.meta.url), "utf8"))
+  .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+
+for (const [mod, code] of [["agents", source], ["sheet-side", sidebar]]) test(`${mod}: a row names the same task once, keeping the fullest title`, () => {
+  const labels = new Function("View", `${code}; return rowLabels;`)(class {});
+  const name = "fury · Find out what the RTS work has changed";
+  for (const short of [name, "fury · Find out wha", "fury · Find out wha…", "fury · Find out wha...", `${name}…`]) {
+    expect(labels(short, `π - ${name}`)).toEqual([name]);
+    expect(labels(name, `⠋ - ${short}`)).toEqual([name]);
+  }
+  expect(labels(name, name)).toEqual([name]);
+  for (const [space, title] of [["car", "careful refactor"], ["car", "car tuning"], ["12 project", "1"], ["12 project", "12"], ["claude-sidecar", "claude"]]) {
+    expect(labels(space, title)).toEqual([space, title]);
+    expect(labels(title, space)).toEqual([title, space]);
+  }
+  for (const short of ["car…", "car...", "careful refactor"]) {
+    expect(labels(short, "careful refactoring")).toEqual(["careful refactoring"]);
+    expect(labels("careful refactoring", short)).toEqual(["careful refactoring"]);
+  }
+  expect(labels("software-factory", "Chief of Staff conversation persistence")).toEqual(["software-factory", "Chief of Staff conversation persistence"]);
+  expect(labels("fury · UI", "π - fury · API")).toEqual(["fury · UI", "π - fury · API"]);
+});
+
 test("both Agents views preserve helpers when a remote coordinator's aliases collide", async () => {
-  const sidebar = (await readFile(new URL("../defaults/mods/sheet-side/agents.js", import.meta.url), "utf8"))
-    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
   const parent = "remote/t1";
   const helper = (address: string, name: string) => ({ address, parent, state: "live", status: "working", labels: { "herdr-subagents.agent": name } });
   const all = [

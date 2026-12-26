@@ -64,6 +64,20 @@ function coordinatorView(all) {
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
+// Pi's prefix and a trailing ellipsis aren't part of the name when comparing titles.
+function rowLabels(space, detail) {
+  if (!detail || space === detail) return [space];
+  const name = clean(space).replace(/^π - /, "");
+  const title = clean(detail).replace(/^π - /, "");
+  const stem = s => s.replace(/(?:…|\.{3})$/, "").trimEnd();
+  const a = stem(name), b = stem(title);
+  if (a && a === b) return [name === a ? name : title];
+  // Short unmarked prefixes can be independent names or automatic tab numbers.
+  if (a && (a !== name || a.length >= 16) && b.startsWith(a)) return [title];
+  if (b && (b !== title || b.length >= 16) && a.startsWith(b)) return [name];
+  return [space, detail];
+}
+
 function labelsFor(list) {
   const leads = new Map();
   for (const pane of panes()) {
@@ -248,12 +262,14 @@ export class AgentList {
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
     const pic = appIcon(a.program, 15, t);
     const full = byPriority || a.pinned;
-    const title = full ? a.space_name || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
+    const labels = rowLabels(a.space_name || label, detail);
+    const title = full ? labels[0] : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
+    const extra = full && labels[1];
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
-      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
+      .tooltip([...labels, machine].filter(Boolean).join(" · "))
       .on_hover((over, cx) => {
         if (over) this.hovered = a.address;
         else if (this.hovered === a.address) this.hovered = null;
@@ -262,9 +278,9 @@ export class AgentList {
       .on_click(() => run("pane.focus", { pane: a.pane }))
       .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
-      .child(h_flex().flex_1().min_w(0).items_center().gap(5)
-        .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
-        .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+      .child(h_flex().flex_1().min_w(0).items_center()
+        .child(div().min_w(0).when(Boolean(extra), el => el.max_w("70%")).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
+        .when(Boolean(extra), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(` · ${extra}`))))
       .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
