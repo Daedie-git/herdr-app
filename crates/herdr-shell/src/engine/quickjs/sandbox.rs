@@ -424,10 +424,10 @@ pub fn max_stack_size_bytes() -> usize {
 /// a millisecond deadline so they finish quickly.
 #[derive(Clone, Copy)]
 struct Budgets {
-    /// Render and layout run inside GPUI's frame; overrunning here is visible
-    /// as a dropped frame, so the budget is the tight one.
+    /// Render and layout: UI thread CPU time on Linux, wall time elsewhere.
     render: Duration,
-    /// An event handler may legitimately do real work before it returns.
+    /// Event/task wall time. Also caps Linux render/layout wall time at the
+    /// next interpreter poll, even when the thread has spent little CPU.
     event: Duration,
     /// Module evaluation at startup, which happens outside any call scope.
     detached: Duration,
@@ -451,7 +451,8 @@ impl Default for Budgets {
 /// [`begin_host_execution`] identifies prelude and module evaluations outside
 /// a scope. A change of either identity restarts the clock. That is what lets
 /// the render path have a tighter budget than an event handler without the
-/// handler needing to be reinstalled between calls.
+/// handler needing to be reinstalled between calls. Linux render/layout calls
+/// have both a CPU budget and a longer wall deadline; see [`Budgets`].
 ///
 /// The engine owns the `Runtime`, so it has to install this — see the module
 /// header.
@@ -490,9 +491,39 @@ enum ExecutionWindow {
     Detached(u64),
 }
 
+// On a busy Linux desktop a quick render can spend its entire budget
+// waiting to be scheduled. Charge the UI thread, not other threads or
+// processes. A clock failure must never disable the wall deadline.
+mod render_clock {
+    use std::time::Duration;
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn thread_time() -> Option<Duration> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn thread_time() -> Option<Duration> {
+        let mut time = std::mem::MaybeUninit::uninit();
+        // SAFETY: the output is writable and is initialized only on success.
+        unsafe {
+            if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) != 0 {
+                tracing::error!(
+                    "reading render CPU time: {}",
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+            let time = time.assume_init();
+            Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+        }
+    }
+}
+
 fn deadline(budgets: Budgets) -> impl FnMut() -> bool + 'static {
     let mut window = None;
     let mut started = Instant::now();
+    let mut cpu_start = None;
 
     move || {
         if scope::current_application_generation()
@@ -505,18 +536,31 @@ fn deadline(budgets: Budgets) -> impl FnMut() -> bool + 'static {
             Some(generation) => ExecutionWindow::Scoped(generation),
             None => DETACHED_EXECUTION.with(|epoch| ExecutionWindow::Detached(epoch.get())),
         };
-        if window != Some(current) {
+        let fresh = window != Some(current);
+        if fresh {
             window = Some(current);
             started = Instant::now();
         }
 
-        let budget = match scope::current_phase() {
-            Some(ScopePhase::Render | ScopePhase::Layout) => budgets.render,
-            Some(ScopePhase::Event | ScopePhase::Task) => budgets.event,
-            None => budgets.detached,
-        };
-
-        started.elapsed() > budget
+        let elapsed = started.elapsed();
+        match scope::current_phase() {
+            Some(ScopePhase::Render | ScopePhase::Layout) => {
+                if fresh {
+                    cpu_start = render_clock::thread_time();
+                }
+                // Only sample again if the ordinary wall budget ran out.
+                if elapsed > budgets.render
+                    && elapsed <= budgets.event
+                    && let Some(start) = cpu_start
+                    && let Some(now) = render_clock::thread_time()
+                {
+                    return now.saturating_sub(start) > budgets.render;
+                }
+                elapsed > budgets.render
+            }
+            Some(ScopePhase::Event | ScopePhase::Task) => elapsed > budgets.event,
+            None => elapsed > budgets.detached,
+        }
     }
 }
 
@@ -787,6 +831,43 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "and it must be cut off promptly"
         );
+    }
+
+    #[gpui::test]
+    fn render_wait_and_loop_limits(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let mut context = gpui::VisualTestContext::from_window(*window, cx);
+        context.update(|window, cx| {
+            let (_guard, _) = scope::enter(window, cx, ScopePhase::Render, None);
+            let mut interrupt = deadline(Budgets {
+                event: Duration::from_secs(5),
+                ..Budgets::default()
+            });
+            let mut short_cap = deadline(Budgets {
+                event: Duration::from_millis(60),
+                ..Budgets::default()
+            });
+            assert!(!short_cap());
+            assert!(!interrupt());
+            std::thread::sleep(Duration::from_millis(70));
+            assert_eq!(
+                interrupt(),
+                !cfg!(target_os = "linux"),
+                "only Linux discounts scheduling pauses"
+            );
+            assert!(short_cap(), "the hard wall limit still applies");
+
+            let runtime = JsRuntime::new().unwrap();
+            runtime.set_interrupt_handler(Some(Box::new(interrupt_handler())));
+            let js = JsContext::full(&runtime).unwrap();
+            let start = render_clock::thread_time();
+            let wall = Instant::now();
+            assert!(js.with(|ctx| ctx.eval::<Value, _>("while (true) {}").is_err()));
+            assert!(wall.elapsed() < Duration::from_secs(5));
+            if let Some(start) = start {
+                assert!(render_clock::thread_time().unwrap() - start < Duration::from_millis(200));
+            }
+        });
     }
 
     #[test]

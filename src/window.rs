@@ -9609,7 +9609,8 @@ export default class Probe extends View {
     if (props().header) { setShared("stole", true); return null; }
     if (this.free === "quiet") { this.resume(rows[0]); return 4; }
     if (this.free === "slow") {
-      const end = Date.now() + 200;
+      // Exceed even the elapsed-time cap if the scheduler gives us very little CPU.
+      const end = Date.now() + 1000;
       while (Date.now() < end) {}
       return 4;
     }
@@ -9740,7 +9741,7 @@ export default class Probe extends View {
         output(cx, "pa", b"\x1b[H\x1b[Kpromise");
         assert_eq!(told("resumed"), "promise", "a continuation needs no other JS entry point");
         ask(cx, "slow");
-        assert_eq!(reach(cx), 0., "the drawing budget interrupts a 200 ms answer");
+        assert_eq!(reach(cx), 0., "the drawing budget interrupts a runaway answer");
         ask(cx, "4");
         output(cx, "pa", "\x1b[H\x1b[K日本 ok".as_bytes());
         assert_eq!(told("cover.rows")["first"], "日本 ok");
