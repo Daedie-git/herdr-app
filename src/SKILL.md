@@ -20,6 +20,10 @@ prints the built-in command list even without an open window. Do not launch bare
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
+When a kept pane returns as a shell after a reboot or core crash,
+`herdr-app integrate claude` (or `pi`) lets Herdr resume the agent's session.
+It edits the agent's settings, so run it only when the person asks.
+
 `app.check_updates` checks for newer releases on demand, even when automatic
 checks are off. When Settings → Updates finds a version available, use
 `app.download_update` to stage it and `app.update` to restart into it.
