@@ -165,8 +165,11 @@ the highlighted line shows where it will land.
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
   mapped; otherwise they stay as the core reported them. They belong to their
-  parent's tab without a pane; the default sidebar shows them,
-  `terminal.peek` opens one, `terminal.keep` gives one a pane.
+  parent's tab without a pane. In the Agents pane, a Pi or Claude Code
+  coordinator that reports its active runs hides finished sub-agents it can
+  match to that report. Their terminals can stay open. For a remote coordinator,
+  helpers on other machines stay visible because machine aliases can differ.
+  `terminal.peek` opens a terminal; `terminal.keep` gives it a pane.
   When the shown space is on another machine, the peek's Keep button uses the
   nearest ancestor's space on the terminal's machine, or the first space there
   if no ancestor has a pane there. Keep is hidden if that machine has no space.
